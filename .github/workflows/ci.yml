@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Metadata & Localization
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against committed binary/game DLLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          FOUND=$(git ls-files '*.dll' '*.exe' '*.pdb' || true)
+          if [ -n "$FOUND" ]; then
+            echo "::error::Compiled binaries or game DLLs must not be committed to the public repository:"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "OK: No .dll/.exe/.pdb files tracked in repository."
+
+      - name: Run repository validation
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            ./scripts/validate_repo.ps1 -ExpectedTag "${{ github.ref_name }}"
+          } else {
+            ./scripts/validate_repo.ps1
+          }

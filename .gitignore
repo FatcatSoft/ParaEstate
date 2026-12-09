@@ -1,0 +1,26 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+dist/
+.vs/
+.idea/
+*.user
+*.suo
+*.cache
+
+# Local machine path overrides (optional)
+LocalPaths.user.props
+
+# Private development docs, reverse-engineering tools & API snapshots
+docs/
+tools/
+__pycache__/
+*.pyc
+
+# Legacy pre-rename folder (if still present locally)
+src/ParalivesAppartments/
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.log

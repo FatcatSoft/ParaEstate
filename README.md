@@ -4,7 +4,7 @@
   <a href="https://github.com/FatcatSoft/ParaEstate/releases/latest"><img src="https://img.shields.io/github/v/release/FatcatSoft/ParaEstate?style=for-the-badge&label=Download&color=2ea44f&logo=github&logoColor=white" alt="Latest Release"></a>
   <a href="https://github.com/FatcatSoft/ParaEstate/releases"><img src="https://img.shields.io/github/downloads/FatcatSoft/ParaEstate/total?style=for-the-badge&label=Downloads&color=2ea44f&logo=github&logoColor=white" alt="Total Downloads"></a>
   <a href="https://github.com/FatcatSoft/ParaEstate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/FatcatSoft/ParaEstate/ci.yml?style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
-  <a href="https://store.steampowered.com/app/1118520/Paralives/"><img src="https://img.shields.io/badge/Paralives-0.1.10.20685-1b2838?style=for-the-badge&logo=steam&logoColor=white" alt="Target Paralives Version"></a>
+  <a href="https://store.steampowered.com/app/1118520/Paralives/"><img src="https://img.shields.io/badge/Paralives-0.1.10b.20685-1b2838?style=for-the-badge&logo=steam&logoColor=white" alt="Target Paralives Version"></a>
   <img src="https://img.shields.io/badge/BepInEx-5.x-0b7285?style=for-the-badge" alt="BepInEx 5">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="License: GPL-3.0"></a>
 </p>

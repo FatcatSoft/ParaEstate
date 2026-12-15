@@ -56,7 +56,7 @@ if (Test-Path $pluginPath) {
     $mGame = [regex]::Match($pluginText, 'public\s+const\s+string\s+TargetGameVersion\s*=\s*"([^"]+)"\s*;')
     if ($mGame.Success) {
         $targetGameVersion = $mGame.Groups[1].Value.Trim()
-        if ($targetGameVersion -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.\-]+)?$') {
+        if ($targetGameVersion -notmatch '^\d+\.\d+\.\d+[A-Za-z]?(?:\.\d+)?(?:-[A-Za-z0-9.\-]+)?$') {
             Add-Err "TargetGameVersion '$targetGameVersion' does not look like a valid version string."
         }
     } else {

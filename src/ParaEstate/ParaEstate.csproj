@@ -6,7 +6,7 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>ParaEstate</AssemblyName>
     <RootNamespace>ParaEstate</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>

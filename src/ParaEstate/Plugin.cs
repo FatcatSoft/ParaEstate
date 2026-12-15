@@ -15,14 +15,14 @@ namespace ParaEstate
     {
         public const string PluginGuid = "com.paraestate.mod";
         public const string PluginName = "ParaEstate";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.1.1";
         public const string GitHubOwner = "FatcatSoft";
         public const string GitHubRepo = "ParaEstate";
         /// <summary>
         /// Paralives build version (GameVersionData.GameVersion) this release was built and verified against.
         /// When set, mismatches show a non-blocking warning in the main menu widget.
         /// </summary>
-        public const string TargetGameVersion = "0.1.10.20685";
+        public const string TargetGameVersion = "0.1.10b.20685";
 
         public static Plugin Instance { get; private set; } = null!;
         public static ManualLogSource Log { get; private set; } = null!;

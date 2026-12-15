@@ -11,9 +11,10 @@ dist/
 # Local machine path overrides (optional)
 LocalPaths.user.props
 
-# Private development docs, reverse-engineering tools & API snapshots
+# Private development docs, reverse-engineering tools, API snapshots & local agent skills
 docs/
 tools/
+.agents/
 __pycache__/
 *.pyc
 

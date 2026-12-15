@@ -35,10 +35,10 @@ namespace ParaEstate.Services
     {
         private static readonly HttpClient Http = CreateHttpClient();
         private static readonly Regex TargetGameVersionRegex = new(
-            @"(?:Paralives|Game\s*Version|Target\s*Game)\s*[:=]\s*v?([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.\-]+)?)",
+            @"(?:Paralives|Game\s*Version|Target\s*Game)\s*[:=]\s*v?([0-9]+(?:\.[0-9]+[A-Za-z]?)*(?:-[A-Za-z0-9.\-]+)?)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex NumericBuildRegex = new(
-            @"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b",
+            @"\b(\d+\.\d+\.\d+[A-Za-z]?(?:\.\d+)?)\b",
             RegexOptions.Compiled);
 
         private readonly object _lock = new();
@@ -252,31 +252,55 @@ namespace ParaEstate.Services
 
         private static string? TryDetectParalivesVersion()
         {
-            // 1. Try Paralives' static version types (Setting.GameVersion, GameVersion, GameVersionData)
-            string[] typeNames = { "Setting.GameVersion", "GameVersion", "GameVersionData" };
-            foreach (string typeName in typeNames)
+            // 1. Primary: FormatService.GetGameVersionForDebugReports(bool, bool, bool)
+            try
             {
-                try
+                var formatType = AccessTools.TypeByName("FormatService");
+                if (formatType != null)
                 {
-                    var type = AccessTools.TypeByName(typeName);
-                    if (type == null)
-                        continue;
-
-                    string? raw = TryReadStaticVersionMember(type, "GameVersion")
-                               ?? TryReadStaticVersionMember(type, "GetGameVersionForDebugReports")
-                               ?? TryReadStaticVersionMember(type, "GetGameVersionNameAndNumericalPrefix");
-
-                    string? extracted = ExtractBuildNumber(raw);
-                    if (!string.IsNullOrEmpty(extracted))
-                        return extracted;
-                }
-                catch (Exception ex)
-                {
-                    Plugin.LogVerbose($"UpdateCheckerService.TryDetect({typeName})", ex);
+                    var debugMethod = AccessTools.Method(
+                        formatType,
+                        "GetGameVersionForDebugReports",
+                        new[] { typeof(bool), typeof(bool), typeof(bool) });
+                    if (debugMethod != null && debugMethod.IsStatic)
+                    {
+                        string? raw = debugMethod.Invoke(null, new object[] { false, false, false })?.ToString()?.Trim();
+                        string? extracted = ExtractBuildNumber(raw);
+                        if (!string.IsNullOrEmpty(extracted))
+                            return extracted;
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                Plugin.LogVerbose("UpdateCheckerService.TryDetect(FormatService)", ex);
+            }
 
-            // 2. Fallback: read the main-menu version label if already instantiated in the scene
+            // 2. Secondary: AssetManager.GetGameVersionNameAndNumericalPrefix() + AssetManager.GameVersion
+            try
+            {
+                var assetMgrType = AccessTools.TypeByName("AssetManager");
+                if (assetMgrType != null)
+                {
+                    string? prefix = TryReadStaticVersionMember(assetMgrType, "GetGameVersionNameAndNumericalPrefix");
+                    string? buildNum = TryReadStaticVersionMember(assetMgrType, "GameVersion");
+                    if (!string.IsNullOrEmpty(prefix))
+                    {
+                        string combined = !string.IsNullOrEmpty(buildNum) && !prefix!.Contains(buildNum)
+                            ? $"{prefix.TrimEnd('.')}.{buildNum}"
+                            : prefix!;
+                        string? extracted = ExtractBuildNumber(combined);
+                        if (!string.IsNullOrEmpty(extracted))
+                            return extracted;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogVerbose("UpdateCheckerService.TryDetect(AssetManager)", ex);
+            }
+
+            // 3. Fallback: read the main-menu version label if already instantiated in the scene
             try
             {
                 var texts = UnityEngine.Object.FindObjectsByType<TMPro.TMP_Text>(FindObjectsSortMode.None);

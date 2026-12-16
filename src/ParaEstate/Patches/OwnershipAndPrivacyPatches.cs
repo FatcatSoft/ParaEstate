@@ -12,9 +12,23 @@ namespace ParaEstate.Patches
     /// </summary>
     internal static class OwnershipAndPrivacyPatches
     {
+        private static readonly NavMeshPath SharedCheckPath = new();
+        private static int _ownershipSyncVersion = 1;
+        private static int _lastSyncedOwnershipVersion = -1;
+        private static ulong _lastSyncedHouseholdGuid;
+
+        internal static void InvalidateOwnedLotsSync()
+        {
+            _ownershipSyncVersion++;
+        }
+
         internal static void OnOwnsLot(HouseholdManager __instance, ulong lotGUID, ref bool __result)
         {
             if (__result || __instance == null || lotGUID == 0)
+                return;
+
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
                 return;
 
             ulong currentHouseholdGuid = __instance.CurrentHouseholdGUID;
@@ -31,8 +45,12 @@ namespace ParaEstate.Patches
             if (__instance == null || lotGUID == 0)
                 return;
 
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return;
+
             ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGUID);
-            if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(canonical, out var lotData) ||
+            if (!lots.TryGetValue(canonical, out var lotData) ||
                 !lotData.IsMultiPropertyEnabled)
             {
                 return;
@@ -111,6 +129,10 @@ namespace ParaEstate.Patches
             if (__instance == null || __result != 0 || HouseholdManager.Instance == null)
                 return;
 
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return;
+
             ulong currentHouseholdGuid = HouseholdManager.Instance.CurrentHouseholdGUID;
             if (currentHouseholdGuid == 0)
                 return;
@@ -125,6 +147,10 @@ namespace ParaEstate.Patches
         internal static void OnIsItemOwnedByPlayer(ItemObjectRoot __instance, ref bool __result)
         {
             if (__result || __instance == null || HouseholdManager.Instance == null)
+                return;
+
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
                 return;
 
             ulong currentHouseholdGuid = HouseholdManager.Instance.CurrentHouseholdGUID;
@@ -147,6 +173,7 @@ namespace ParaEstate.Patches
         /// Ensures CurrentHousehold.Data.OwnedLots always includes every multi-property lot
         /// where the active household owns or rents at least one unit (so vanilla Build Mode
         /// recognizes doors, walls, hover/selection, and item placement on secondary/mixed-use lots).
+        /// Version-gated to O(1) when neither the active household nor ownership state has changed.
         /// </summary>
         internal static void EnsureCurrentHouseholdOwnedLotsSynced()
         {
@@ -155,13 +182,26 @@ namespace ParaEstate.Patches
                 return;
 
             ulong currentHouseholdGuid = hhMgr.CurrentHouseholdGUID;
+            if (currentHouseholdGuid == 0)
+                return;
+
+            if (currentHouseholdGuid == _lastSyncedHouseholdGuid &&
+                _lastSyncedOwnershipVersion == _ownershipSyncVersion)
+            {
+                return;
+            }
+
             var hhData = hhMgr.CurrentHousehold?.Data;
-            if (currentHouseholdGuid == 0 || hhData == null)
+            if (hhData == null)
                 return;
 
             var lots = Plugin.SaveService.CurrentState?.Lots;
             if (lots == null || lots.Count == 0)
+            {
+                _lastSyncedHouseholdGuid = currentHouseholdGuid;
+                _lastSyncedOwnershipVersion = _ownershipSyncVersion;
                 return;
+            }
 
             hhData.OwnedLots ??= new System.Collections.Generic.List<ulong>();
             Services.ZoneRegistryService.SanitizeHouseholdOwnedLots(hhData.OwnedLots);
@@ -188,6 +228,9 @@ namespace ParaEstate.Patches
                     addedAny = true;
                 }
             }
+
+            _lastSyncedHouseholdGuid = currentHouseholdGuid;
+            _lastSyncedOwnershipVersion = _ownershipSyncVersion;
 
             if (addedAny)
             {
@@ -272,9 +315,12 @@ namespace ParaEstate.Patches
 
         internal static bool OnCanCharacterFindPathPrefix(AssetCharacter assetCharacter, Vector3 targetPosition, ref bool __result)
         {
-            if (assetCharacter != null && !Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
+            if (assetCharacter == null || !Plugin.ZoneRegistry.IsPointNearAnyMultiPropertyLotXZ(targetPosition))
+                return true;
+
+            if (!Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
             {
-                Plugin.Log.LogInfo($"[AccessControl] Blocked CanCharacterFindPath for {assetCharacter.GUID} -> {targetPosition}");
+                Plugin.LogVerboseInfo($"[AccessControl] Blocked CanCharacterFindPath for {assetCharacter.GUID} -> {targetPosition}");
                 __result = false;
                 return false;
             }
@@ -291,19 +337,19 @@ namespace ParaEstate.Patches
             if (!__result || assetCharacter == null)
                 return;
 
-            var lots = Plugin.SaveService?.CurrentState?.Lots;
-            if (lots == null || lots.Count == 0)
+            // Fast spatial gate: skip duplicate NavMesh.CalculatePath when segment doesn't overlap any multi-property lot.
+            if (!Plugin.ZoneRegistry.DoesSegmentOverlapAnyMultiPropertyLotXZ(fromPosition, targetPosition))
                 return;
 
-            var checkPath = new NavMeshPath();
+            SharedCheckPath.ClearCorners();
             int areaMask = PathfindingManager.GetCharacterNavmeshAreaMaskUsable(assetCharacter);
-            if (!NavMesh.CalculatePath(fromPosition, targetPosition, areaMask, checkPath) ||
-                checkPath.status != NavMeshPathStatus.PathComplete)
+            if (!NavMesh.CalculatePath(fromPosition, targetPosition, areaMask, SharedCheckPath) ||
+                SharedCheckPath.status != NavMeshPathStatus.PathComplete)
             {
                 return;
             }
 
-            if (Plugin.AccessControl.DoesPathCrossRestrictedZone(assetCharacter, checkPath, out var crossedLots))
+            if (Plugin.AccessControl.DoesPathCrossRestrictedZone(assetCharacter, SharedCheckPath, out var crossedLots))
             {
                 if (!Plugin.AccessControl.TryRecalculatePathAvoidingRestrictedDoors(
                         assetCharacter, fromPosition, targetPosition, crossedLots, out _))
@@ -315,9 +361,11 @@ namespace ParaEstate.Patches
 
         internal static bool OnGetCharacterPathPrefix(AssetCharacter assetCharacter, Vector3 targetPosition, ref NavMeshPath __result)
         {
-            if (assetCharacter != null && !Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
+            if (assetCharacter != null &&
+                Plugin.ZoneRegistry.IsPointNearAnyMultiPropertyLotXZ(targetPosition) &&
+                !Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
             {
-                Plugin.Log.LogInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} -> {targetPosition}");
+                Plugin.LogVerboseInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} -> {targetPosition}");
 
                 // Cancel the blocked head interaction and clear pathfinding for both NPCs and player characters
                 // so nobody ever enters an infinite "Unreachable location!" retry loop (e.g. if a guest pass expired mid-walk).
@@ -352,19 +400,33 @@ namespace ParaEstate.Patches
             if (assetCharacter == null || __result == null || __result.status == NavMeshPathStatus.PathInvalid)
                 return;
 
-            if (!Plugin.AccessControl.DoesPathCrossRestrictedZone(assetCharacter, __result, out var crossedLots))
+            if (!Plugin.AccessControl.DoesPathCrossRestrictedZone(assetCharacter, __result, out var crossedLots, out string? blockDetail))
                 return;
 
             if (Plugin.AccessControl.TryRecalculatePathAvoidingRestrictedDoors(
                     assetCharacter, fromPosition, targetPosition, crossedLots, out var safePath))
             {
-                Plugin.Log.LogInfo($"[AccessControl] Rerouted path for {assetCharacter.GUID} -> {targetPosition} to avoid restricted zone(s).");
+                Plugin.LogVerboseInfo($"[AccessControl] Rerouted path for {assetCharacter.GUID} -> {targetPosition} to avoid restricted zone(s).");
                 __result = safePath;
                 return;
             }
 
             // No legal path exists without crossing a restricted zone.
-            Plugin.Log.LogInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} -> {targetPosition} (only route crosses restricted zone).");
+            Plugin.LogVerboseInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} from {fromPosition} -> {targetPosition} (only route crosses restricted zone: {blockDetail ?? "n/a"}).");
+            try
+            {
+                PathfindingManager.Instance?.SetCharacterPathfindingDataToNull(assetCharacter);
+                var queue = assetCharacter.Data?.CurrentInteractionsInQueue;
+                if (queue != null && queue.Count > 0 && InteractionManager.Instance != null)
+                {
+                    InteractionManager.Instance.CancelInteraction(queue[0]);
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.LogVerbose("OwnershipAndPrivacyPatches", ex);
+            }
+
             __result = new NavMeshPath();
         }
 
@@ -399,7 +461,7 @@ namespace ParaEstate.Patches
                     if (homeLotGuid != 0)
                         newInteractionValues.LotGUID = homeLotGuid;
 
-                    Plugin.Log.LogInfo($"[AccessControl] Redirected GoHome for {character.GUID} -> lot {homeLotGuid} pos {homePos}");
+                    Plugin.LogVerboseInfo($"[AccessControl] Redirected GoHome for {character.GUID} -> lot {homeLotGuid} pos {homePos}");
                 }
             }
 
@@ -410,7 +472,7 @@ namespace ParaEstate.Patches
                 var targetItem = ItemManager.Instance.GetItemByInstanceID(target.ItemInstanceID);
                 if (targetItem != null && !Plugin.AccessControl.CanCharacterUseItem(character, targetItem))
                 {
-                    Plugin.Log.LogInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter item #{target.ItemInstanceID} for {character.GUID}");
+                    Plugin.LogVerboseInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter item #{target.ItemInstanceID} for {character.GUID}");
                     __result = null;
                     return false;
                 }
@@ -438,7 +500,7 @@ namespace ParaEstate.Patches
                         var redirectedWork = newInteractionValues.Target;
                         redirectedWork.WorldPosition = workPos;
                         newInteractionValues.Target = redirectedWork;
-                        Plugin.Log.LogInfo($"[LotIntegrity] Redirected blocked work interaction for {character.GUID} on lot {targetLotGuid} -> {workPos}");
+                        Plugin.LogVerboseInfo($"[LotIntegrity] Redirected blocked work interaction for {character.GUID} on lot {targetLotGuid} -> {workPos}");
                         return true;
                     }
 
@@ -460,7 +522,7 @@ namespace ParaEstate.Patches
                     }
                 }
 
-                Plugin.Log.LogInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter pos {target.WorldPosition} for {character.GUID}");
+                Plugin.LogVerboseInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter pos {target.WorldPosition} for {character.GUID}");
                 __result = null;
                 return false;
             }
@@ -534,7 +596,7 @@ namespace ParaEstate.Patches
                     Plugin.LotIntegrity.TryGetWorkplaceOrEntrancePointOnLot(character, rawLotGuid, out Vector3 workPos))
                 {
                     __result = (PathfindingManager.FindRandomPositionInLotResult.Success, workPos);
-                    Plugin.Log.LogInfo($"[LotIntegrity] FindRandomPositionInLot -> Workplace/entrance for worker {character.GUID} on lot {rawLotGuid} at {workPos}");
+                    Plugin.LogVerboseInfo($"[LotIntegrity] FindRandomPositionInLot -> Workplace/entrance for worker {character.GUID} on lot {rawLotGuid} at {workPos}");
                     return false;
                 }
             }
@@ -543,7 +605,7 @@ namespace ParaEstate.Patches
             if (Plugin.AccessControl.TryGetCharacterResidentialHomePointOnLot(character, rawLotGuid, out Vector3 unitPos))
             {
                 __result = (PathfindingManager.FindRandomPositionInLotResult.Success, unitPos);
-                Plugin.Log.LogInfo($"[AccessControl] FindRandomPositionInLot -> Residential unit for {character.GUID} on lot {rawLotGuid} at {unitPos}");
+                Plugin.LogVerboseInfo($"[AccessControl] FindRandomPositionInLot -> Residential unit for {character.GUID} on lot {rawLotGuid} at {unitPos}");
                 return false;
             }
 
@@ -594,7 +656,7 @@ namespace ParaEstate.Patches
                 if (homeLotGuid != 0)
                     data.Interaction.LotGUID = homeLotGuid;
 
-                Plugin.Log.LogInfo($"[AccessControl] Adjusted InjectInsideLotPosition for {character.GUID} -> lot {homeLotGuid} pos {homePos}");
+                Plugin.LogVerboseInfo($"[AccessControl] Adjusted InjectInsideLotPosition for {character.GUID} -> lot {homeLotGuid} pos {homePos}");
             }
         }
 

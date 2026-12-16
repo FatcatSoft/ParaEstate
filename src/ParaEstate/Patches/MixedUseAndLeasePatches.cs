@@ -88,7 +88,7 @@ namespace ParaEstate.Patches
 
         internal static void OnAdvanceTimeUpdate()
         {
-            if (Plugin.NewGamePresets.IsNewGameSession && Plugin.NewGamePresets.PendingPresetCount > 0)
+            if (Plugin.NewGamePresets.NeedsTownSweep)
                 Plugin.NewGamePresets.ApplyPendingPresetsToAllTownLots();
 
             Plugin.Leases.ProcessDueRentPayments();

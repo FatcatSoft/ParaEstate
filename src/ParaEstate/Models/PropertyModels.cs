@@ -73,8 +73,21 @@ namespace ParaEstate.Models
         /// </summary>
         public ulong OriginalLotTypeGuid { get; set; }
 
-        public PropertyUnit? FindUnitByZoneId(int zoneInstanceId) =>
-            Units.FirstOrDefault(u => u.ZoneInstanceIds.Contains(zoneInstanceId));
+        public PropertyUnit? FindUnitByZoneId(int zoneInstanceId)
+        {
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var unit = Units[i];
+                var ids = unit.ZoneInstanceIds;
+                for (int j = 0; j < ids.Count; j++)
+                {
+                    if (ids[j] == zoneInstanceId)
+                        return unit;
+                }
+            }
+
+            return null;
+        }
 
         /// <summary>
         /// Returns true if the household owns all private (non-common) units on this lot.
@@ -85,8 +98,19 @@ namespace ParaEstate.Models
             if (householdGuid == 0)
                 return false;
 
-            var privateUnits = Units.Where(u => u.Category != UnitCategory.Common).ToList();
-            return privateUnits.Count > 0 && privateUnits.All(u => u.OwnerHouseholdGuid == householdGuid);
+            bool hasAnyPrivate = false;
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var unit = Units[i];
+                if (unit.Category == UnitCategory.Common)
+                    continue;
+
+                hasAnyPrivate = true;
+                if (unit.OwnerHouseholdGuid != householdGuid)
+                    return false;
+            }
+
+            return hasAnyPrivate;
         }
     }
 
@@ -205,7 +229,13 @@ namespace ParaEstate.Models
             if (ZoneInstanceIds.Count == 0)
                 return true;
 
-            return ZoneInstanceIds.Any(id => !StaffOnlyZoneIds.Contains(id));
+            for (int i = 0; i < ZoneInstanceIds.Count; i++)
+            {
+                if (!StaffOnlyZoneIds.Contains(ZoneInstanceIds[i]))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>

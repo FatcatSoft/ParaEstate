@@ -16,7 +16,8 @@ namespace ParaEstate.Services
     {
         public static RoomVisibilityService? Instance { get; private set; }
 
-        private const float EvaluationIntervalSeconds = 0.5f;
+        private const float EvaluationIntervalSeconds = 1.5f;
+        private const float SteadyEnforceIntervalSeconds = 0.25f;
         private const float FadeSpeed = 3.2f; // ~0.31s full transition
 
         private static readonly int PropBaseColor = Shader.PropertyToID("_BaseColor");
@@ -63,7 +64,29 @@ namespace ParaEstate.Services
             public MeshFilter? OverlayFilter;
             public MeshRenderer? OverlayRenderer;
             public Mesh? CachedSourceMesh;
+            public Vector3 LastOverlayPos;
+            public Quaternion LastOverlayRot;
+            public Vector3 LastOverlayScale;
+            public bool OverlayTransformInitialized;
             public float LastOverlayAlpha = -1f;
+        }
+
+        private sealed class MaterialOriginalProps
+        {
+            public Dictionary<int, Color> Colors = new(4);
+            public bool HasEmissionColor;
+            public Color EmissionColor;
+            public Dictionary<int, float> Floats = new(4);
+        }
+
+        private sealed class CachedItemVisuals
+        {
+            public ItemObjectRoot Item = null!;
+            public Renderer[] Renderers = Array.Empty<Renderer>();
+            public bool[] IsMirrorGlass = Array.Empty<bool>();
+            public Light[] Lights = Array.Empty<Light>();
+            public bool IsDoor;
+            public bool IsDoorResolved;
         }
 
         private sealed class DarkenedRendererState
@@ -77,10 +100,10 @@ namespace ParaEstate.Services
             public bool HadPropertyBlock;
             public Material[]? OriginalSharedMaterials;
             public bool SwappedToBlackoutMaterial;
-            public Dictionary<int, Color> OriginalColors = new(4);
+            public Dictionary<int, Color> OriginalColors = null!;
             public bool HasEmissionColor;
             public Color OriginalEmissionColor;
-            public Dictionary<int, float> OriginalFloats = new(4);
+            public Dictionary<int, float> OriginalFloats = null!;
             public float LastAppliedDarkness = -1f;
             public RoomDarkeningMode LastAppliedMode = RoomDarkeningMode.Off;
             public bool CulledByUs;
@@ -89,7 +112,11 @@ namespace ParaEstate.Services
 
         private readonly Dictionary<int, DarkenedZoneState> _zones = new();
         private readonly HashSet<ulong> _darkenedLots = new();
+        private readonly HashSet<ulong> _darkenedLiveLots = new();
         private readonly Dictionary<int, DarkenedRendererState> _renderers = new();
+        private readonly Dictionary<int, MaterialOriginalProps> _sharedMaterialPropsCache = new();
+        private readonly Dictionary<int, CachedItemVisuals> _itemVisualCache = new();
+        private readonly Dictionary<ulong, int> _lastLotLayers = new();
         private readonly Dictionary<int, Light> _suppressedLights = new();
         private readonly Dictionary<int, MeshRenderer> _suppressedSunbeams = new();
         private readonly Dictionary<ulong, CharacterVisual> _hiddenCharacters = new();
@@ -104,9 +131,12 @@ namespace ParaEstate.Services
         private readonly List<int> _staleIntKeys = new();
         private readonly List<ulong> _staleUlongKeys = new();
         private readonly HashSet<int> _visitedItemIds = new();
+        private readonly HashSet<int> _visitedWallIds = new();
+        private readonly HashSet<int> _activeDoorIds = new();
         private readonly HashSet<int> _activeLightIds = new();
         private readonly HashSet<int> _activeSunbeamIds = new();
         private readonly HashSet<ulong> _activeHiddenCharIds = new();
+        private readonly List<AssetCharacter> _scratchActiveMembers = new(8);
         private readonly List<Renderer> _scratchRenderers = new();
         private readonly List<ItemObjectLight> _scratchLights = new();
 
@@ -115,8 +145,10 @@ namespace ParaEstate.Services
         private Material? _blackoutWallMaterial;
 
         private bool _dirty = true;
+        private bool _hasActiveFades = true;
         private bool _loggedFirstDiagnostic;
         private float _nextEvalTime;
+        private float _nextSteadyEnforceTime;
         private int _evalId;
         private GameStates _lastPlayerState = GameStates.LiveMode;
         private bool _lastEditingTown;
@@ -172,6 +204,7 @@ namespace ParaEstate.Services
         public void MarkDirty()
         {
             _dirty = true;
+            _hasActiveFades = true;
         }
 
         /// <summary>
@@ -182,6 +215,9 @@ namespace ParaEstate.Services
             foreach (var kvp in _renderers)
                 RestoreRenderer(kvp.Value);
             _renderers.Clear();
+            _sharedMaterialPropsCache.Clear();
+            _itemVisualCache.Clear();
+            _lastLotLayers.Clear();
 
             foreach (var kvp in _suppressedLights)
             {
@@ -216,8 +252,10 @@ namespace ParaEstate.Services
             }
             _zones.Clear();
             _darkenedLots.Clear();
+            _darkenedLiveLots.Clear();
 
             _dirty = true;
+            _hasActiveFades = true;
             _loggedFirstDiagnostic = false;
         }
 
@@ -263,13 +301,38 @@ namespace ParaEstate.Services
                 _dirty = false;
                 _nextEvalTime = Time.unscaledTime + EvaluationIntervalSeconds;
                 EvaluateAllLots(player, currentState, isEditingTown, activeHh, mode);
+                _hasActiveFades = true;
             }
 
             if (_zones.Count > 0 || _renderers.Count > 0 || _hiddenCharacters.Count > 0 ||
                 _suppressedLights.Count > 0 || _suppressedSunbeams.Count > 0)
             {
-                TickAnimationsAndEnforce(player, mode);
+                bool layerChanged = DidAnyDarkenedLotLayerChange(player);
+                if (_hasActiveFades || layerChanged || Time.unscaledTime >= _nextSteadyEnforceTime)
+                {
+                    _nextSteadyEnforceTime = Time.unscaledTime + SteadyEnforceIntervalSeconds;
+                    TickAnimationsAndEnforce(player, mode);
+                }
             }
+        }
+
+        private bool DidAnyDarkenedLotLayerChange(Player? player)
+        {
+            if (player == null || _darkenedLiveLots.Count == 0)
+                return false;
+
+            bool changed = false;
+            foreach (ulong liveLot in _darkenedLiveLots)
+            {
+                int currentLayer = player.GetLotLayer(liveLot);
+                if (!_lastLotLayers.TryGetValue(liveLot, out int prevLayer) || prevLayer != currentLayer)
+                {
+                    _lastLotLayers[liveLot] = currentLayer;
+                    changed = true;
+                }
+            }
+
+            return changed;
         }
 
         // -------------------------------------------------------------------------
@@ -285,6 +348,7 @@ namespace ParaEstate.Services
         {
             _evalId++;
             _darkenedLots.Clear();
+            _darkenedLiveLots.Clear();
 
             var lots = Plugin.SaveService?.CurrentState?.Lots;
             if (lots == null || lots.Count == 0 ||
@@ -366,6 +430,7 @@ namespace ParaEstate.Services
                         diagDarkened++;
                         _darkenedLots.Add(canonicalLot);
                         _darkenedLots.Add(liveLot);
+                        _darkenedLiveLots.Add(liveLot);
 
                         if (!_zones.TryGetValue(zone.InstanceID, out var zState))
                         {
@@ -473,23 +538,23 @@ namespace ParaEstate.Services
                    state == GameStates.Terrain;
         }
 
-        private static List<AssetCharacter> CollectActiveHouseholdMembers(ulong householdGuid)
+        private List<AssetCharacter> CollectActiveHouseholdMembers(ulong householdGuid)
         {
-            var result = new List<AssetCharacter>(4);
+            _scratchActiveMembers.Clear();
             var hh = HouseholdManager.Instance?.GetHouseholdByGUID(householdGuid);
             var charMgr = CharacterManager.Instance;
             var ids = hh?.Data?.Characters;
             if (ids == null || charMgr == null)
-                return result;
+                return _scratchActiveMembers;
 
             for (int i = 0; i < ids.Count; i++)
             {
                 var ch = charMgr.GetCharacterByGUID(ids[i]);
                 if (ch?.Data != null && !ch.Data.IsDeadOrTakenAway)
-                    result.Add(ch);
+                    _scratchActiveMembers.Add(ch);
             }
 
-            return result;
+            return _scratchActiveMembers;
         }
 
         private static bool ShouldDarkenZoneByAccess(
@@ -774,7 +839,7 @@ namespace ParaEstate.Services
                                     continue;
 
                                 // Protect exterior/hallway doors and windows!
-                                bool isPassThrough = item.Hole != null || item.GetComponentInChildren<ItemObjectDoor>() != null;
+                                bool isPassThrough = item.Hole != null || IsItemDoorCached(item);
                                 if (isPassThrough)
                                 {
                                     if (!bothSidesDarkened)
@@ -856,9 +921,9 @@ namespace ParaEstate.Services
             // 1e. Catch interior stair railings / standalone fences & fence posts sitting inside darkened zones
             //     (e.g. wooden railing around a stairwell opening that isn't part of the room's outer contour).
             var segMgr = SegmentManager.Instance;
-            if (segMgr != null && _darkenedLots.Count > 0)
+            if (segMgr != null && _darkenedLiveLots.Count > 0)
             {
-                foreach (ulong lotGuid in _darkenedLots)
+                foreach (ulong lotGuid in _darkenedLiveLots)
                 {
                     var lotSegments = segMgr.GetLotSegments(lotGuid);
                     if (lotSegments == null)
@@ -1032,6 +1097,86 @@ namespace ParaEstate.Services
                 _renderers.Remove(_staleIntKeys[i]);
         }
 
+        private CachedItemVisuals GetOrBuildItemVisuals(ItemObjectRoot item)
+        {
+            int itemId = item.InstanceID;
+            if (_itemVisualCache.TryGetValue(itemId, out var cached) && cached.Item == item)
+                return cached;
+
+            bool isMirrorItem = item.GetComponentInChildren<ItemObjectMirror>(true) != null;
+
+            _scratchRenderers.Clear();
+            item.GetComponentsInChildren(true, _scratchRenderers);
+
+            int validCount = 0;
+            for (int r = 0; r < _scratchRenderers.Count; r++)
+            {
+                var rend = _scratchRenderers[r];
+                if (rend != null && (rend is MeshRenderer || rend is SkinnedMeshRenderer))
+                    validCount++;
+            }
+
+            var renderers = validCount > 0 ? new Renderer[validCount] : Array.Empty<Renderer>();
+            var isMirrorFlags = validCount > 0 ? new bool[validCount] : Array.Empty<bool>();
+            int idx = 0;
+            for (int r = 0; r < _scratchRenderers.Count; r++)
+            {
+                var rend = _scratchRenderers[r];
+                if (rend == null || (rend is not MeshRenderer && rend is not SkinnedMeshRenderer))
+                    continue;
+
+                renderers[idx] = rend;
+                isMirrorFlags[idx] = isMirrorItem &&
+                    rend.sharedMaterial?.shader != null &&
+                    rend.sharedMaterial.shader.name.IndexOf("Mirror", StringComparison.OrdinalIgnoreCase) >= 0;
+                idx++;
+            }
+
+            _scratchLights.Clear();
+            item.GetComponentsInChildren(true, _scratchLights);
+            int lightCount = 0;
+            for (int l = 0; l < _scratchLights.Count; l++)
+            {
+                if (_scratchLights[l]?.Light != null)
+                    lightCount++;
+            }
+
+            var lights = lightCount > 0 ? new Light[lightCount] : Array.Empty<Light>();
+            int lIdx = 0;
+            for (int l = 0; l < _scratchLights.Count; l++)
+            {
+                var lc = _scratchLights[l]?.Light;
+                if (lc != null)
+                    lights[lIdx++] = lc;
+            }
+
+            cached = new CachedItemVisuals
+            {
+                Item = item,
+                Renderers = renderers,
+                IsMirrorGlass = isMirrorFlags,
+                Lights = lights
+            };
+            _itemVisualCache[itemId] = cached;
+            return cached;
+        }
+
+        private bool IsItemDoorCached(ItemObjectRoot item)
+        {
+            int itemId = item.InstanceID;
+            if (_itemVisualCache.TryGetValue(itemId, out var cached) && cached.Item == item)
+            {
+                if (!cached.IsDoorResolved)
+                {
+                    cached.IsDoor = item.GetComponentInChildren<ItemObjectDoor>() != null;
+                    cached.IsDoorResolved = true;
+                }
+                return cached.IsDoor;
+            }
+
+            return item.GetComponentInChildren<ItemObjectDoor>() != null;
+        }
+
         private void CollectItemRecursive(ItemObjectRoot? item, int zoneId, bool suppressLightsHere, int depth)
         {
             if (item == null || depth > 5 || item.IsImpostorForLot != 0)
@@ -1040,30 +1185,21 @@ namespace ParaEstate.Services
             if (!_visitedItemIds.Add(item.InstanceID))
                 return;
 
-            bool isMirrorItem = item.GetComponentInChildren<ItemObjectMirror>(true) != null;
-
-            _scratchRenderers.Clear();
-            item.GetComponentsInChildren(true, _scratchRenderers);
-            for (int r = 0; r < _scratchRenderers.Count; r++)
+            var visuals = GetOrBuildItemVisuals(item);
+            for (int r = 0; r < visuals.Renderers.Length; r++)
             {
-                var rend = _scratchRenderers[r];
-                if (rend == null || (rend is not MeshRenderer && rend is not SkinnedMeshRenderer))
+                var rend = visuals.Renderers[r];
+                if (rend == null)
                     continue;
 
-                bool isMirrorGlass = isMirrorItem &&
-                    rend.sharedMaterial?.shader != null &&
-                    rend.sharedMaterial.shader.name.IndexOf("Mirror", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                RegisterOrTouchRenderer(rend, zoneId, ownerItem: item, isItemRenderer: true, isMirrorGlass: isMirrorGlass);
+                RegisterOrTouchRenderer(rend, zoneId, ownerItem: item, isItemRenderer: true, isMirrorGlass: visuals.IsMirrorGlass[r]);
             }
 
             if (suppressLightsHere)
             {
-                _scratchLights.Clear();
-                item.GetComponentsInChildren(true, _scratchLights);
-                for (int l = 0; l < _scratchLights.Count; l++)
+                for (int l = 0; l < visuals.Lights.Length; l++)
                 {
-                    var lightComp = _scratchLights[l]?.Light;
+                    var lightComp = visuals.Lights[l];
                     if (lightComp == null)
                         continue;
 
@@ -1211,7 +1347,8 @@ namespace ParaEstate.Services
                 return;
             }
 
-            var activeDoorIds = new HashSet<int>();
+            _activeDoorIds.Clear();
+            _visitedWallIds.Clear();
             var lotMgr = LotManager.Instance;
             var dirtyVis = ItemManager.Instance?.DirtyVisibilities;
 
@@ -1245,6 +1382,9 @@ namespace ParaEstate.Services
                         if (zone.Segments[s]?.Segment is not SegmentWallObject wall || wall.WallSections == null)
                             continue;
 
+                        if (!_visitedWallIds.Add(wall.InstanceID))
+                            continue;
+
                         if (!Plugin.ZoneRegistry.TryGetWallSides(canonicalLot, wall.InstanceID, out var sides) || sides == null)
                             continue;
 
@@ -1263,11 +1403,11 @@ namespace ParaEstate.Services
                                 if (item == null || item.IsImpostorForLot != 0)
                                     continue;
 
-                                if (item.GetComponentInChildren<ItemObjectDoor>() == null)
+                                if (!IsItemDoorCached(item))
                                     continue;
 
                                 int doorId = item.InstanceID;
-                                activeDoorIds.Add(doorId);
+                                _activeDoorIds.Add(doorId);
 
                                 if (!_trackedEntryDoors.ContainsKey(doorId))
                                 {
@@ -1294,7 +1434,7 @@ namespace ParaEstate.Services
             _staleIntKeys.Clear();
             foreach (var kvp in _trackedEntryDoors)
             {
-                if (!activeDoorIds.Contains(kvp.Key) || kvp.Value.Item == null)
+                if (!_activeDoorIds.Contains(kvp.Key) || kvp.Value.Item == null)
                 {
                     if (kvp.Value.Item != null)
                     {
@@ -1416,6 +1556,50 @@ namespace ParaEstate.Services
         private void SnapshotOriginalMaterialValues(Renderer renderer, DarkenedRendererState state)
         {
             var mat = renderer.sharedMaterial;
+            if (!state.HadPropertyBlock && mat != null)
+            {
+                int matId = mat.GetInstanceID();
+                if (!_sharedMaterialPropsCache.TryGetValue(matId, out var sharedProps))
+                {
+                    sharedProps = new MaterialOriginalProps();
+                    for (int i = 0; i < ColorPropIds.Length; i++)
+                    {
+                        int pid = ColorPropIds[i];
+                        if (mat.HasProperty(pid))
+                            sharedProps.Colors[pid] = mat.GetColor(pid);
+                    }
+
+                    if (mat.HasProperty(PropEmissionColor))
+                    {
+                        sharedProps.HasEmissionColor = true;
+                        sharedProps.EmissionColor = mat.GetColor(PropEmissionColor);
+                    }
+
+                    for (int i = 0; i < EmissiveFloatPropIds.Length; i++)
+                    {
+                        int pid = EmissiveFloatPropIds[i];
+                        if (mat.HasProperty(pid))
+                            sharedProps.Floats[pid] = mat.GetFloat(pid);
+                    }
+
+                    if (mat.HasProperty(PropSmoothness))
+                        sharedProps.Floats[PropSmoothness] = mat.GetFloat(PropSmoothness);
+
+                    if (mat.HasProperty(PropMetallic))
+                        sharedProps.Floats[PropMetallic] = mat.GetFloat(PropMetallic);
+
+                    _sharedMaterialPropsCache[matId] = sharedProps;
+                }
+
+                state.OriginalColors = sharedProps.Colors;
+                state.HasEmissionColor = sharedProps.HasEmissionColor;
+                state.OriginalEmissionColor = sharedProps.EmissionColor;
+                state.OriginalFloats = sharedProps.Floats;
+                return;
+            }
+
+            state.OriginalColors = new Dictionary<int, Color>(4);
+            state.OriginalFloats = new Dictionary<int, float>(4);
             if (state.HadPropertyBlock)
                 renderer.GetPropertyBlock(_scratchMpb);
 
@@ -1512,6 +1696,7 @@ namespace ParaEstate.Services
             // 1. Advance zone fade animations and update floor overlay caps.
             _staleIntKeys.Clear();
             bool anyZoneFinishedReveal = false;
+            bool anyZoneAnimating = false;
 
             foreach (var kvp in _zones)
             {
@@ -1526,7 +1711,10 @@ namespace ParaEstate.Services
                 }
 
                 if (Mathf.Abs(zState.CurrentDarkness - zState.TargetDarkness) > 0.0005f)
+                {
                     zState.CurrentDarkness = Mathf.MoveTowards(zState.CurrentDarkness, zState.TargetDarkness, step);
+                    anyZoneAnimating = true;
+                }
 
                 if (zState.TargetDarkness <= 0.001f && zState.CurrentDarkness <= 0.001f)
                 {
@@ -1546,6 +1734,8 @@ namespace ParaEstate.Services
 
             if (anyZoneFinishedReveal)
                 _dirty = true;
+
+            _hasActiveFades = anyZoneAnimating || anyZoneFinishedReveal;
 
             // 2. Apply darkness or culling to tracked renderers (O(1) lookup by ZoneInstanceId).
             foreach (var kvp in _renderers)
@@ -1782,10 +1972,22 @@ namespace ParaEstate.Services
             }
 
             var srcTransform = floorPlat.TopRenderer.transform;
-            zState.OverlayGo.transform.SetPositionAndRotation(
-                srcTransform.position + Vector3.up * 0.025f,
-                srcTransform.rotation);
-            zState.OverlayGo.transform.localScale = srcTransform.lossyScale;
+            Vector3 desiredPos = srcTransform.position + Vector3.up * 0.025f;
+            Quaternion desiredRot = srcTransform.rotation;
+            Vector3 desiredScale = srcTransform.lossyScale;
+
+            if (!zState.OverlayTransformInitialized ||
+                (zState.LastOverlayPos - desiredPos).sqrMagnitude > 1e-6f ||
+                Quaternion.Angle(zState.LastOverlayRot, desiredRot) > 0.01f ||
+                (zState.LastOverlayScale - desiredScale).sqrMagnitude > 1e-6f)
+            {
+                zState.OverlayGo.transform.SetPositionAndRotation(desiredPos, desiredRot);
+                zState.OverlayGo.transform.localScale = desiredScale;
+                zState.LastOverlayPos = desiredPos;
+                zState.LastOverlayRot = desiredRot;
+                zState.LastOverlayScale = desiredScale;
+                zState.OverlayTransformInitialized = true;
+            }
 
             float targetAlpha = mode == RoomDarkeningMode.FullBlackout
                 ? zState.CurrentDarkness

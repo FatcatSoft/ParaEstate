@@ -91,6 +91,8 @@ namespace ParaEstate.Patches
 
         internal static void OnLoadGame(ulong savedGameGUID, bool isNewGame)
         {
+            Plugin.ZoneRegistry.Clear();
+            OwnershipAndPrivacyPatches.InvalidateOwnedLotsSync();
             string? saveName = SavedGameManager.Instance?.CurrentSavedGame?.FileNameNoExtension;
             Plugin.SaveService.LoadForSave(savedGameGUID, saveName);
             Plugin.NewGamePresets.OnSaveLoading(isNewGame);
@@ -130,8 +132,10 @@ namespace ParaEstate.Patches
             PropertyManagementModal.Instance?.Close();
             NativeUIStyles.CloseConfirmation();
             RoomVisibilityService.Instance?.ResetAll();
-            Plugin.SaveService.SaveCurrent();
+            // Do NOT flush to disk on unload: "Quit Without Saving" must leave the last saved sidecar intact.
             Plugin.SaveService.Clear();
+            Plugin.ZoneRegistry.Clear();
+            OwnershipAndPrivacyPatches.InvalidateOwnedLotsSync();
             Plugin.NewGamePresets.ClearPending();
             Plugin.Blueprints.OnPremadePlacementCancelled();
             Plugin.AccessControl.ClearAllGuestPasses();
@@ -140,20 +144,23 @@ namespace ParaEstate.Patches
                 Plugin.BuildPermissions.SetSandboxBuildAnywhere(false);
         }
 
-        internal static void OnCreateAutoSave()
+        internal static void OnCreateAutoSave(AssetSavedGame? save)
         {
-            Plugin.SaveService.SaveCurrent();
+            Plugin.SaveService.FlushToDisk(save);
         }
 
-        internal static void OnManualSave()
+        internal static void OnManualSave(AssetSavedGame? __instance)
         {
-            Plugin.SaveService.SaveCurrent();
+            Plugin.SaveService.FlushToDisk(__instance);
         }
 
         internal static void OnLoadLot(AssetLot lotAsset)
         {
             if (lotAsset == null)
                 return;
+
+            Plugin.ZoneRegistry.InvalidatePerimeterIndex();
+            OwnershipAndPrivacyPatches.InvalidateOwnedLotsSync();
 
             ulong canonicalGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(
                 lotAsset.IsProxyLot && lotAsset.RealLotGUID != 0 ? lotAsset.RealLotGUID : lotAsset.GUID);

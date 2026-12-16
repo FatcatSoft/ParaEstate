@@ -91,6 +91,7 @@ namespace ParaEstate.Services
                 }
 
                 buyer.Data.Money -= price;
+                buyer.IsSaveDirty = true;
             }
 
             // Credit previous owner if the unit was owned by another household.
@@ -665,6 +666,7 @@ namespace ParaEstate.Services
                 household.Data.OwnedLots.Remove(liveAsset);
 
             household.Data.OwnedLots.Insert(0, targetGuid);
+            household.IsSaveDirty = true;
         }
 
         /// <summary>
@@ -1238,6 +1240,7 @@ namespace ParaEstate.Services
             if (hh?.Data != null)
             {
                 hh.Data.Money += amount;
+                hh.IsSaveDirty = true;
             }
         }
 
@@ -1257,6 +1260,7 @@ namespace ParaEstate.Services
                 !household.Data.OwnedLots.Contains(targetGuid))
             {
                 household.Data.OwnedLots.Add(targetGuid);
+                household.IsSaveDirty = true;
             }
         }
 
@@ -1271,9 +1275,11 @@ namespace ParaEstate.Services
             if (hh?.Data?.OwnedLots != null)
             {
                 ZoneRegistryService.SanitizeHouseholdOwnedLots(hh.Data.OwnedLots);
-                hh.Data.OwnedLots.Remove(canonical);
+                bool removed = hh.Data.OwnedLots.Remove(canonical);
                 if (liveAsset != 0)
-                    hh.Data.OwnedLots.Remove(liveAsset);
+                    removed |= hh.Data.OwnedLots.Remove(liveAsset);
+                if (removed)
+                    hh.IsSaveDirty = true;
             }
         }
     }

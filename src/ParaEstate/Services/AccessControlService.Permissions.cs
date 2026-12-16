@@ -254,7 +254,17 @@ namespace ParaEstate.Services
             NavMeshPath? path,
             out HashSet<ulong> crossedLotGuids)
         {
-            crossedLotGuids = new HashSet<ulong>();
+            return DoesPathCrossRestrictedZone(character, path, out crossedLotGuids, out _);
+        }
+
+        public bool DoesPathCrossRestrictedZone(
+            AssetCharacter? character,
+            NavMeshPath? path,
+            out HashSet<ulong> crossedLotGuids,
+            out string? firstBlockDetail)
+        {
+            crossedLotGuids = null!;
+            firstBlockDetail = null;
             if (character == null || path == null || path.status == NavMeshPathStatus.PathInvalid)
                 return false;
 
@@ -264,6 +274,23 @@ namespace ParaEstate.Services
 
             Vector3[] corners = path.corners;
             if (corners == null || corners.Length < 2)
+                return false;
+
+            // Fast path AABB overlap check against all loaded multi-property lots.
+            float pathMinX = corners[0].x;
+            float pathMaxX = corners[0].x;
+            float pathMinZ = corners[0].z;
+            float pathMaxZ = corners[0].z;
+            for (int i = 1; i < corners.Length; i++)
+            {
+                Vector3 c = corners[i];
+                if (c.x < pathMinX) pathMinX = c.x;
+                if (c.x > pathMaxX) pathMaxX = c.x;
+                if (c.z < pathMinZ) pathMinZ = c.z;
+                if (c.z > pathMaxZ) pathMaxZ = c.z;
+            }
+
+            if (!Plugin.ZoneRegistry.DoesBoundsOverlapAnyMultiPropertyLotXZ(pathMinX, pathMaxX, pathMinZ, pathMaxZ))
                 return false;
 
             // If the character is currently standing inside a restricted zone (e.g. after ending a visit
@@ -283,6 +310,8 @@ namespace ParaEstate.Services
                     return false;
             }
 
+            string? capturedDetail = null;
+
             bool IsForbiddenSample(Vector3 point, out ulong lotGuid)
             {
                 lotGuid = 0;
@@ -297,7 +326,25 @@ namespace ParaEstate.Services
 
                 if (!CanCharacterAccessZone(foundLot, zone.InstanceID, character))
                 {
+                    // Raised foundations / crawlspaces (< 1.5m ceiling height) are non-walkable structural voids:
+                    // exterior entrance stairs or porch ramps climbing over a foundation must never be treated
+                    // as trespassing into a private room.
+                    float fy = ZoneRegistryService.GetZoneFloorWorldY(zone);
+                    float rh = ZoneRegistryService.GetZoneRoomHeight(zone, fy);
+                    if (rh < 1.5f)
+                        return false;
+
                     lotGuid = foundLot;
+                    if (capturedDetail == null && Plugin.Settings?.VerboseLogging?.Value == true)
+                    {
+                        string unitName = "unknown";
+                        if (Plugin.SaveService.CurrentState.Lots.TryGetValue(foundLot, out var ld))
+                        {
+                            var u = ld.FindUnitByZoneId(zone.InstanceID);
+                            if (u != null) unitName = $"{u.DisplayName}({u.Category})";
+                        }
+                        capturedDetail = $"pt={point} zone={zone.InstanceID} layer={zone.Layer} floorY={fy:F2} h={rh:F2} unit='{unitName}' charHh={GetCharacterHouseholdGuid(character)}";
+                    }
                     return true;
                 }
 
@@ -311,26 +358,27 @@ namespace ParaEstate.Services
 
                 // Check endpoint corner b.
                 if (IsForbiddenSample(b, out ulong lotB))
-                    crossedLotGuids.Add(lotB);
+                    (crossedLotGuids ??= new HashSet<ulong>()).Add(lotB);
 
                 // Check segment midpoint (and quarter points on longer straight segments).
                 float dist = Vector3.Distance(a, b);
                 if (dist > 0.35f)
                 {
                     if (IsForbiddenSample((a + b) * 0.5f, out ulong lotMid))
-                        crossedLotGuids.Add(lotMid);
+                        (crossedLotGuids ??= new HashSet<ulong>()).Add(lotMid);
                 }
 
                 if (dist > 2.2f)
                 {
                     if (IsForbiddenSample(Vector3.Lerp(a, b, 0.25f), out ulong lotQ1))
-                        crossedLotGuids.Add(lotQ1);
+                        (crossedLotGuids ??= new HashSet<ulong>()).Add(lotQ1);
                     if (IsForbiddenSample(Vector3.Lerp(a, b, 0.75f), out ulong lotQ3))
-                        crossedLotGuids.Add(lotQ3);
+                        (crossedLotGuids ??= new HashSet<ulong>()).Add(lotQ3);
                 }
             }
 
-            return crossedLotGuids.Count > 0;
+            firstBlockDetail = capturedDetail;
+            return crossedLotGuids != null && crossedLotGuids.Count > 0;
         }
 
         /// <summary>
@@ -370,19 +418,12 @@ namespace ParaEstate.Services
                     if (canonicalLot == 0)
                         continue;
 
-                    ulong liveLot = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(canonicalLot);
-                    var assetLot = LotManager.Instance?.GetLotByGUID(liveLot != 0 ? liveLot : canonicalLot)
-                        ?? LotManager.Instance?.GetLotByGUID(canonicalLot);
-                    if (assetLot?.LoadedItems == null)
-                        continue;
-
-                    foreach (var item in assetLot.LoadedItems.Values)
+                    var cachedDoors = Plugin.ZoneRegistry.GetLotDoors(canonicalLot);
+                    for (int d = 0; d < cachedDoors.Count; d++)
                     {
-                        if (item == null)
-                            continue;
-
-                        var door = item.GetComponentInChildren<ItemObjectDoor>();
-                        if (door == null || door.Links == null || door.Links.Count == 0)
+                        var item = cachedDoors[d].Item;
+                        var door = cachedDoors[d].Door;
+                        if (item == null || door == null || door.Links == null || door.Links.Count == 0)
                             continue;
 
                         var wall = item.WallSectionPlacedOn?.Wall;

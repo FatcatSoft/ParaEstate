@@ -15,7 +15,7 @@ namespace ParaEstate
     {
         public const string PluginGuid = "com.paraestate.mod";
         public const string PluginName = "ParaEstate";
-        public const string PluginVersion = "0.1.1";
+        public const string PluginVersion = "0.1.2";
         public const string GitHubOwner = "FatcatSoft";
         public const string GitHubRepo = "ParaEstate";
         /// <summary>
@@ -112,6 +112,12 @@ namespace ParaEstate
         {
             if (Settings?.VerboseLogging?.Value == true)
                 Log?.LogDebug($"[{context}] {ex.GetType().Name}: {ex.Message}");
+        }
+
+        public static void LogVerboseInfo(string message)
+        {
+            if (Settings?.VerboseLogging?.Value == true)
+                Log?.LogDebug(message);
         }
     }
 }

@@ -49,6 +49,8 @@ namespace ParaEstate.UI
         private int _pendingDeferredRebuildFrames;
         private int _openedFrame;
         private bool _isInternalCursorReset;
+        private bool _lastSyncedBuildMode;
+        private float _nextTopBarSyncTime;
 
         private GameObject? _outlinesRootGo;
         private Material? _outlineVisibleMaterial;
@@ -260,11 +262,21 @@ namespace ParaEstate.UI
             {
                 if (_isOpen)
                     Close();
-                SyncTopRightGameBarButton(false);
+                if (_lastSyncedBuildMode || Time.unscaledTime >= _nextTopBarSyncTime)
+                {
+                    _lastSyncedBuildMode = false;
+                    _nextTopBarSyncTime = Time.unscaledTime + 0.35f;
+                    SyncTopRightGameBarButton(false);
+                }
                 return;
             }
 
-            SyncTopRightGameBarButton(inBuildMode);
+            if (!_lastSyncedBuildMode || Time.unscaledTime >= _nextTopBarSyncTime)
+            {
+                _lastSyncedBuildMode = true;
+                _nextTopBarSyncTime = Time.unscaledTime + 0.35f;
+                SyncTopRightGameBarButton(inBuildMode);
+            }
 
             // Auto-open if queued from UILotInfo ("Split into Units" / "Open Divider in Build Mode")
             if (_queuedLotGuidOnBuildEnter != 0)
@@ -349,6 +361,19 @@ namespace ParaEstate.UI
             }
         }
 
+        private static ulong ResolveTopBarBuildLotGuid()
+        {
+            var player = BuildPermissionService.ResolvePlayer(0);
+            if (player != null && player.CameraLookingAtLotGUID != 0)
+            {
+                ulong camCanonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(player.CameraLookingAtLotGUID);
+                if (camCanonical != 0)
+                    return camCanonical;
+            }
+
+            return Plugin.ZoneRegistry.TryDetectActiveLotGuid();
+        }
+
         public void SyncTopRightGameBarButton(bool inBuildMode)
         {
             UIGameBar? gameBar = null;
@@ -381,7 +406,7 @@ namespace ParaEstate.UI
                 ulong currentHh = HouseholdManager.Instance?.CurrentHouseholdGUID ?? 0;
                 ulong activeLot = _activeLotGuid != 0 && _isOpen
                     ? _activeLotGuid
-                    : Plugin.ZoneRegistry.TryDetectActiveLotGuid();
+                    : ResolveTopBarBuildLotGuid();
 
                 shouldShow = CanCurrentPlayerUseDividerOnLot(activeLot, currentHh);
             }

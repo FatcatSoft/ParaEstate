@@ -73,9 +73,121 @@ namespace ParaEstate.Services
             }
         }
 
+        internal sealed class CachedZoneGeometry
+        {
+            public ZoneWallObject Zone = null!;
+            public int InstanceId;
+            public int Layer;
+            public float SurfaceArea;
+            public float MinX;
+            public float MaxX;
+            public float MinZ;
+            public float MaxZ;
+            public float FloorY;
+            public float RoomHeight;
+            public Vector2[] PolyXZ = Array.Empty<Vector2>();
+        }
+
+        internal sealed class CachedLotGeometry
+        {
+            public ulong CanonicalLotGuid;
+            public List<ZoneWallObject> SortedZones = new();
+            public CachedZoneGeometry[] ZoneBounds = Array.Empty<CachedZoneGeometry>();
+            public bool HasBounds;
+            public float MinX;
+            public float MaxX;
+            public float MinZ;
+            public float MaxZ;
+            public List<(ItemObjectRoot Item, ItemObjectDoor Door)> CachedDoors = new();
+            public bool DoorsCached;
+        }
+
         private readonly Dictionary<ulong, Dictionary<int, WallSideInfo>> _wallSidesByLot = new();
         private readonly Dictionary<ulong, (string TargetUnitId, string SourceUnitId)> _pendingUnitMerges = new();
         private readonly Dictionary<ulong, List<RoomPolygonSnapshot>> _preUpdateRoomSnapshots = new();
+        private readonly Dictionary<ulong, CachedLotGeometry> _lotGeometryCache = new();
+        private readonly List<LotPerimeterZoneObject> _cachedPerimeters = new();
+        private readonly Dictionary<ulong, ulong> _proxyToPerimeterGuid = new();
+        private readonly Dictionary<ulong, ulong> _perimeterToProxyGuid = new();
+        private readonly Dictionary<ulong, ulong> _lotToRealGuid = new();
+        private readonly List<ulong> _scratchCandidateLots = new(8);
+        private static readonly List<(ItemObjectRoot Item, ItemObjectDoor Door)> EmptyDoorsList = new(0);
+        private ZoneManager? _indexedZoneManager;
+        private int _indexedAllZonesCount = -1;
+
+        public void Clear()
+        {
+            _wallSidesByLot.Clear();
+            _pendingUnitMerges.Clear();
+            _preUpdateRoomSnapshots.Clear();
+            _lotGeometryCache.Clear();
+            InvalidatePerimeterIndex();
+        }
+
+        public void InvalidatePerimeterIndex()
+        {
+            _cachedPerimeters.Clear();
+            _proxyToPerimeterGuid.Clear();
+            _perimeterToProxyGuid.Clear();
+            _lotToRealGuid.Clear();
+            _indexedZoneManager = null;
+            _indexedAllZonesCount = -1;
+        }
+
+        public bool HasWallSideCache(ulong lotGuid)
+        {
+            ulong canonical = ResolveCanonicalLotGuid(lotGuid);
+            return canonical != 0 && _wallSidesByLot.ContainsKey(canonical);
+        }
+
+        private void EnsurePerimeterIndexFresh()
+        {
+            var zm = ZoneManager.Instance;
+            var allZones = zm?.AllZones;
+            if (zm == null || allZones == null)
+                return;
+
+            if (_indexedZoneManager == zm && _indexedAllZonesCount == allZones.Count)
+                return;
+
+            _cachedPerimeters.Clear();
+            _proxyToPerimeterGuid.Clear();
+            _perimeterToProxyGuid.Clear();
+            _lotToRealGuid.Clear();
+
+            for (int i = 0; i < allZones.Count; i++)
+            {
+                if (allZones[i] is not LotPerimeterZoneObject lp || lp == null)
+                    continue;
+
+                _cachedPerimeters.Add(lp);
+
+                ulong realGuid = lp.RealLotGUID;
+                if (lp.LotGUID != 0 && realGuid != 0)
+                    _lotToRealGuid[lp.LotGUID] = realGuid;
+
+                if (lp.IsUsingProxyPremadeLot && lp.ProxyPremadeLotGUID != 0)
+                {
+                    if (lp.LotGUID != 0)
+                    {
+                        _proxyToPerimeterGuid[lp.ProxyPremadeLotGUID] = lp.LotGUID;
+                        _perimeterToProxyGuid[lp.LotGUID] = lp.ProxyPremadeLotGUID;
+                    }
+
+                    if (realGuid != 0)
+                        _lotToRealGuid[lp.ProxyPremadeLotGUID] = realGuid;
+                }
+            }
+
+            _indexedZoneManager = zm;
+            _indexedAllZonesCount = allZones.Count;
+        }
+
+        public IReadOnlyList<LotPerimeterZoneObject> GetCachedLotPerimeters()
+        {
+            EnsurePerimeterIndexFresh();
+            return _cachedPerimeters;
+        }
 
         /// <summary>
         /// Snapshots the 2D XZ polygons of all currently assigned rooms on the lot right before
@@ -192,28 +304,22 @@ namespace ParaEstate.Services
                 }
             }
 
-            // Map town premade proxy AssetLot GUID (e.g. Chez Maurice's ProxyPremadeLotGUID) <-> town perimeter LotGUID.
-            var allZones = ZoneManager.Instance?.AllZones;
-            if (allZones != null)
-            {
-                for (int i = 0; i < allZones.Count; i++)
-                {
-                    if (allZones[i] is LotPerimeterZoneObject lp && lp != null && lp.IsUsingProxyPremadeLot)
-                    {
-                        if (lp.ProxyPremadeLotGUID == lotGuid && lp.LotGUID != 0)
-                        {
-                            if (savedLots != null && savedLots.ContainsKey(lp.ProxyPremadeLotGUID))
-                                return lp.ProxyPremadeLotGUID;
-                            return lp.LotGUID;
-                        }
+            // O(1) lookup via cached perimeter index (replaces O(AllZones) linear scan).
+            EnsurePerimeterIndexFresh();
 
-                        if (lp.LotGUID == lotGuid && lp.ProxyPremadeLotGUID != 0 &&
-                            savedLots != null && savedLots.ContainsKey(lp.ProxyPremadeLotGUID))
-                        {
-                            return lp.ProxyPremadeLotGUID;
-                        }
-                    }
-                }
+            if (_proxyToPerimeterGuid.TryGetValue(lotGuid, out ulong perimeterGuid) && perimeterGuid != 0)
+            {
+                if (savedLots != null && savedLots.ContainsKey(lotGuid))
+                    return lotGuid;
+                return perimeterGuid;
+            }
+
+            if (savedLots != null &&
+                _perimeterToProxyGuid.TryGetValue(lotGuid, out ulong proxyGuid) &&
+                proxyGuid != 0 &&
+                savedLots.ContainsKey(proxyGuid))
+            {
+                return proxyGuid;
             }
 
             return lotGuid;
@@ -260,20 +366,9 @@ namespace ParaEstate.Services
             if (lotGuid == 0)
                 return 0;
 
-            var allZones = ZoneManager.Instance?.AllZones;
-            if (allZones != null)
-            {
-                for (int i = 0; i < allZones.Count; i++)
-                {
-                    if (allZones[i] is LotPerimeterZoneObject lp && lp != null &&
-                        (lp.LotGUID == lotGuid || (lp.IsUsingProxyPremadeLot && lp.ProxyPremadeLotGUID == lotGuid)))
-                    {
-                        ulong real = lp.RealLotGUID;
-                        if (real != 0)
-                            return real;
-                    }
-                }
-            }
+            EnsurePerimeterIndexFresh();
+            if (_lotToRealGuid.TryGetValue(lotGuid, out ulong realGuid) && realGuid != 0)
+                return realGuid;
 
             ulong proxy = TryFindLoadedProxyLotGuid(lotGuid);
             return proxy != 0 ? proxy : lotGuid;
@@ -435,6 +530,24 @@ namespace ParaEstate.Services
                 }
             }
 
+            if (oldLotGuid != 0 && oldLotGuid != newLotGuid)
+            {
+                if (_wallSidesByLot.TryGetValue(oldLotGuid, out var oldWalls))
+                {
+                    _wallSidesByLot.Remove(oldLotGuid);
+                    _wallSidesByLot[newLotGuid] = oldWalls;
+                }
+                _lotGeometryCache.Remove(oldLotGuid);
+            }
+            if (oldProxyGuid != 0 && oldProxyGuid != newLotGuid)
+            {
+                if (_wallSidesByLot.TryGetValue(oldProxyGuid, out var proxyWalls) && !_wallSidesByLot.ContainsKey(newLotGuid))
+                    _wallSidesByLot[newLotGuid] = proxyWalls;
+                _wallSidesByLot.Remove(oldProxyGuid);
+                _lotGeometryCache.Remove(oldProxyGuid);
+            }
+            InvalidatePerimeterIndex();
+
             if (changed)
             {
                 Plugin.SaveService!.SaveCurrent();
@@ -548,9 +661,237 @@ namespace ParaEstate.Services
             }
 
             _wallSidesByLot[lotGuid] = wallMap;
+            RebuildLotGeometryCache(lotGuid, wallZones);
             ProcessPendingUnitMerge(lotGuid);
             ReconcileUnitZones(lotGuid, wallZones);
             MarkLotPlatformsMaterialDirty(wallZones);
+        }
+
+        private CachedLotGeometry RebuildLotGeometryCache(ulong canonicalLotGuid, List<ZoneWallObject> wallZones)
+        {
+            var geom = new CachedLotGeometry
+            {
+                CanonicalLotGuid = canonicalLotGuid,
+                SortedZones = wallZones
+            };
+
+            if (wallZones.Count > 0)
+            {
+                var list = new List<CachedZoneGeometry>(wallZones.Count);
+                float lotMinX = float.MaxValue;
+                float lotMaxX = float.MinValue;
+                float lotMinZ = float.MaxValue;
+                float lotMaxZ = float.MinValue;
+
+                for (int i = 0; i < wallZones.Count; i++)
+                {
+                    var zone = wallZones[i];
+                    if (zone == null || zone.IsGlobal || zone.Segments == null || zone.Segments.Count < 3)
+                        continue;
+
+                    int segCount = zone.Segments.Count;
+                    var poly = new List<Vector2>(segCount);
+                    float zMinX = float.MaxValue;
+                    float zMaxX = float.MinValue;
+                    float zMinZ = float.MaxValue;
+                    float zMaxZ = float.MinValue;
+
+                    for (int s = 0; s < segCount; s++)
+                    {
+                        var node = zone.Segments[s]?.FirstNode;
+                        if (node == null)
+                            continue;
+
+                        Vector3 p = node.Position;
+                        poly.Add(new Vector2(p.x, p.z));
+                        if (p.x < zMinX) zMinX = p.x;
+                        if (p.x > zMaxX) zMaxX = p.x;
+                        if (p.z < zMinZ) zMinZ = p.z;
+                        if (p.z > zMaxZ) zMaxZ = p.z;
+                    }
+
+                    if (poly.Count < 3)
+                        continue;
+
+                    float floorY = GetZoneFloorWorldY(zone);
+                    float roomHeight = GetZoneRoomHeight(zone, floorY);
+                    list.Add(new CachedZoneGeometry
+                    {
+                        Zone = zone,
+                        InstanceId = zone.InstanceID,
+                        Layer = zone.Layer,
+                        SurfaceArea = zone.SurfaceArea,
+                        MinX = zMinX,
+                        MaxX = zMaxX,
+                        MinZ = zMinZ,
+                        MaxZ = zMaxZ,
+                        FloorY = floorY,
+                        RoomHeight = roomHeight,
+                        PolyXZ = poly.ToArray()
+                    });
+
+                    if (zMinX < lotMinX) lotMinX = zMinX;
+                    if (zMaxX > lotMaxX) lotMaxX = zMaxX;
+                    if (zMinZ < lotMinZ) lotMinZ = zMinZ;
+                    if (zMaxZ > lotMaxZ) lotMaxZ = zMaxZ;
+                }
+
+                if (list.Count > 0)
+                {
+                    geom.ZoneBounds = list.ToArray();
+                    geom.HasBounds = true;
+                    // Expand lot AABB by 2.0m for safe conservative overlap gating.
+                    geom.MinX = lotMinX - 2.0f;
+                    geom.MaxX = lotMaxX + 2.0f;
+                    geom.MinZ = lotMinZ - 2.0f;
+                    geom.MaxZ = lotMaxZ + 2.0f;
+                }
+            }
+
+            _lotGeometryCache[canonicalLotGuid] = geom;
+            return geom;
+        }
+
+        private CachedLotGeometry? GetOrBuildLotGeometry(ulong canonicalLotGuid)
+        {
+            if (canonicalLotGuid == 0)
+                return null;
+
+            if (_lotGeometryCache.TryGetValue(canonicalLotGuid, out var existing))
+            {
+                // Verify zones haven't been destroyed (e.g. lot unloaded/reloaded).
+                if (existing.ZoneBounds.Length == 0 || existing.ZoneBounds[0].Zone != null)
+                    return existing;
+            }
+
+            var zones = GetLotWallZones(canonicalLotGuid);
+            return RebuildLotGeometryCache(canonicalLotGuid, zones);
+        }
+
+        public bool IsPointNearAnyMultiPropertyLotXZ(Vector3 worldPos)
+        {
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return false;
+
+            float x = worldPos.x;
+            float z = worldPos.z;
+
+            foreach (var kvp in lots)
+            {
+                var ld = kvp.Value;
+                if (ld == null || !ld.IsMultiPropertyEnabled)
+                    continue;
+
+                var geom = GetOrBuildLotGeometry(kvp.Key);
+                if (geom == null || !geom.HasBounds)
+                    continue;
+
+                if (x >= geom.MinX && x <= geom.MaxX && z >= geom.MinZ && z <= geom.MaxZ)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public bool DoesSegmentOverlapAnyMultiPropertyLotXZ(Vector3 a, Vector3 b)
+        {
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return false;
+
+            float minX = a.x < b.x ? a.x : b.x;
+            float maxX = a.x > b.x ? a.x : b.x;
+            float minZ = a.z < b.z ? a.z : b.z;
+            float maxZ = a.z > b.z ? a.z : b.z;
+
+            foreach (var kvp in lots)
+            {
+                var ld = kvp.Value;
+                if (ld == null || !ld.IsMultiPropertyEnabled)
+                    continue;
+
+                var geom = GetOrBuildLotGeometry(kvp.Key);
+                if (geom == null || !geom.HasBounds)
+                    continue;
+
+                if (maxX >= geom.MinX && minX <= geom.MaxX && maxZ >= geom.MinZ && minZ <= geom.MaxZ)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public bool DoesBoundsOverlapAnyMultiPropertyLotXZ(float minX, float maxX, float minZ, float maxZ)
+        {
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return false;
+
+            foreach (var kvp in lots)
+            {
+                var ld = kvp.Value;
+                if (ld == null || !ld.IsMultiPropertyEnabled)
+                    continue;
+
+                var geom = GetOrBuildLotGeometry(kvp.Key);
+                if (geom == null || !geom.HasBounds)
+                    continue;
+
+                if (maxX >= geom.MinX && minX <= geom.MaxX && maxZ >= geom.MinZ && minZ <= geom.MaxZ)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public IReadOnlyList<(ItemObjectRoot Item, ItemObjectDoor Door)> GetLotDoors(ulong canonicalLotGuid)
+        {
+            if (canonicalLotGuid == 0)
+                return EmptyDoorsList;
+
+            var geom = GetOrBuildLotGeometry(canonicalLotGuid);
+            if (geom == null)
+                return EmptyDoorsList;
+
+            if (geom.DoorsCached)
+            {
+                // Quick sanity check that cached items haven't been destroyed.
+                bool allValid = true;
+                for (int i = 0; i < geom.CachedDoors.Count; i++)
+                {
+                    if (geom.CachedDoors[i].Item == null || geom.CachedDoors[i].Door == null)
+                    {
+                        allValid = false;
+                        break;
+                    }
+                }
+                if (allValid)
+                    return geom.CachedDoors;
+            }
+
+            geom.CachedDoors.Clear();
+            ulong liveLot = ResolveLiveAssetLotGuid(canonicalLotGuid);
+            var assetLot = LotManager.Instance?.GetLotByGUID(liveLot != 0 ? liveLot : canonicalLotGuid)
+                ?? LotManager.Instance?.GetLotByGUID(canonicalLotGuid);
+
+            if (assetLot?.LoadedItems != null)
+            {
+                foreach (var item in assetLot.LoadedItems.Values)
+                {
+                    if (item == null || item.WallSectionPlacedOn?.Wall == null)
+                        continue;
+
+                    var door = item.GetComponentInChildren<ItemObjectDoor>();
+                    if (door != null && door.Links != null && door.Links.Count > 0)
+                    {
+                        geom.CachedDoors.Add((item, door));
+                    }
+                }
+            }
+
+            geom.DoorsCached = true;
+            return geom.CachedDoors;
         }
 
         private static void MarkLotPlatformsMaterialDirty(List<ZoneWallObject> wallZones)

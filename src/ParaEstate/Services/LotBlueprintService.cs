@@ -780,7 +780,9 @@ namespace ParaEstate.Services
 
         private static void SyncCompaniesToAssetLot(ulong canonicalGuid, LotMultiPropertyData lotData)
         {
-            var assetLot = LotManager.Instance?.GetLotByGUID(canonicalGuid);
+            ulong liveGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(canonicalGuid);
+            var assetLot = (liveGuid != 0 ? LotManager.Instance?.GetLotByGUID(liveGuid) : null)
+                ?? LotManager.Instance?.GetLotByGUID(canonicalGuid);
             if (assetLot?.Data == null)
                 return;
 
@@ -812,6 +814,7 @@ namespace ParaEstate.Services
             if (companies.Count > 0)
             {
                 assetLot.Data.Companies = companies.ToArray();
+                assetLot.IsSaveDirty = true;
                 lotData.PreservedCompanyGuids = companies.ToList();
             }
         }

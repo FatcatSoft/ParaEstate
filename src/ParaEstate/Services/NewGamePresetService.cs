@@ -18,9 +18,11 @@ namespace ParaEstate.Services
         private readonly Dictionary<string, LotBlueprint> _pendingPresetsByAddress = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _pendingAddressTimestamps = new(StringComparer.OrdinalIgnoreCase);
         private bool _isNewGameSession;
+        private bool _initialTownSweepDone;
 
         public bool IsNewGameSession => _isNewGameSession;
         public int PendingPresetCount => _pendingPresetsByLotGuid.Count + _pendingPresetsByAddress.Count;
+        public bool NeedsTownSweep => _isNewGameSession && !_initialTownSweepDone && PendingPresetCount > 0;
 
         /// <summary>
         /// Called from SavedGameManager.LoadGame postfix.
@@ -63,25 +65,28 @@ namespace ParaEstate.Services
             _pendingPresetsByAddress.Clear();
             _pendingAddressTimestamps.Clear();
             _isNewGameSession = false;
+            _initialTownSweepDone = false;
         }
 
         /// <summary>
         /// Immediately applies any loaded New Game presets to matching town lots already present in ZoneManager
         /// (covering both loaded 3D lots and impostor/proxy lots that didn't trigger LoadLot after LoadGame).
+        /// Runs once per town load to avoid continuous per-frame scans when optional presets don't match this map.
         /// </summary>
         public void ApplyPendingPresetsToAllTownLots()
         {
-            if (!_isNewGameSession || PendingPresetCount == 0)
+            if (!_isNewGameSession || _initialTownSweepDone || PendingPresetCount == 0)
                 return;
 
-            var allZones = ZoneManager.Instance?.AllZones;
-            if (allZones == null || allZones.Count == 0)
+            var perimeters = Plugin.ZoneRegistry.GetCachedLotPerimeters();
+            if (perimeters.Count == 0)
                 return;
 
             var visited = new HashSet<ulong>();
-            for (int i = 0; i < allZones.Count; i++)
+            for (int i = 0; i < perimeters.Count; i++)
             {
-                if (allZones[i] is not LotPerimeterZoneObject lp || lp == null)
+                var lp = perimeters[i];
+                if (lp == null)
                     continue;
 
                 ulong canonicalGuid = lp.LotGUID != 0 ? lp.LotGUID : lp.RealLotGUID;
@@ -94,6 +99,8 @@ namespace ParaEstate.Services
 
                 TryApplyPendingPresetForLot(canonicalGuid, assetLot, lp.GetAddress());
             }
+
+            _initialTownSweepDone = true;
         }
 
         /// <summary>

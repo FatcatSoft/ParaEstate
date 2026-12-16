@@ -222,7 +222,8 @@ namespace ParaEstate.Services
             if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
                 return true;
 
-            if (!Plugin.ZoneRegistry.TryGetWallSides(lotGuid, wallSegment.InstanceID, out var sides) || sides == null)
+            if ((!Plugin.ZoneRegistry.TryGetWallSides(lotGuid, wallSegment.InstanceID, out var sides) || sides == null) &&
+                !Plugin.ZoneRegistry.HasWallSideCache(lotGuid))
             {
                 Plugin.ZoneRegistry.RefreshLot(lotGuid);
                 Plugin.ZoneRegistry.TryGetWallSides(lotGuid, wallSegment.InstanceID, out sides);
@@ -270,7 +271,8 @@ namespace ParaEstate.Services
             if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
                 return WallBuildPermission.Full;
 
-            if (!Plugin.ZoneRegistry.TryGetWallSides(lotGuid, segment.InstanceID, out var sides) || sides == null)
+            if ((!Plugin.ZoneRegistry.TryGetWallSides(lotGuid, segment.InstanceID, out var sides) || sides == null) &&
+                !Plugin.ZoneRegistry.HasWallSideCache(lotGuid))
             {
                 Plugin.ZoneRegistry.RefreshLot(lotGuid);
                 Plugin.ZoneRegistry.TryGetWallSides(lotGuid, segment.InstanceID, out sides);

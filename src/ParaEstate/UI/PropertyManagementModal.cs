@@ -127,9 +127,15 @@ namespace ParaEstate.UI
                 BuildPropertyDividerUI.Instance.RebuildPanelUI();
         }
 
+        private float _nextTopBarSyncTime;
+
         private void Update()
         {
-            SyncLiveModeTopBarButton();
+            if (Time.unscaledTime >= _nextTopBarSyncTime)
+            {
+                _nextTopBarSyncTime = Time.unscaledTime + 0.4f;
+                SyncLiveModeTopBarButton();
+            }
 
             if (!_isOpen)
                 return;

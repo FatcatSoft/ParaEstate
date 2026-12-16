@@ -326,24 +326,25 @@ namespace ParaEstate.Patches
             }
 
             var hh = HouseholdManager.Instance;
-            var allZones = ZoneManager.Instance?.AllZones;
-            if (hh == null || allZones == null)
+            if (hh == null)
                 return true;
 
-            for (int i = 0; i < allZones.Count; i++)
+            var perimeters = Plugin.ZoneRegistry.GetCachedLotPerimeters();
+            for (int i = 0; i < perimeters.Count; i++)
             {
-                if (allZones[i] is LotPerimeterZoneObject lp && lp != null)
-                {
-                    bool owns = (lp.LotGUID != 0 && hh.OwnsLot(lp.LotGUID)) ||
-                                (lp.RealLotGUID != 0 && hh.OwnsLot(lp.RealLotGUID));
-                    if (!owns)
-                        continue;
+                var lp = perimeters[i];
+                if (lp == null)
+                    continue;
 
-                    if (Services.ZoneRegistryService.IsPointInsideZoneObjectXZ(lp, cursorPosition.x, cursorPosition.z))
-                    {
-                        __result = (false, cursorPosition);
-                        return false;
-                    }
+                bool owns = (lp.LotGUID != 0 && hh.OwnsLot(lp.LotGUID)) ||
+                            (lp.RealLotGUID != 0 && hh.OwnsLot(lp.RealLotGUID));
+                if (!owns)
+                    continue;
+
+                if (Services.ZoneRegistryService.IsPointInsideZoneObjectXZ(lp, cursorPosition.x, cursorPosition.z))
+                {
+                    __result = (false, cursorPosition);
+                    return false;
                 }
             }
 

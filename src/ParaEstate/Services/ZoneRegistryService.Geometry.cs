@@ -126,22 +126,25 @@ namespace ParaEstate.Services
 
         public bool TryFindZoneAtWorldPosition(Vector3 worldPos, out ulong lotGuid, out ZoneWallObject? foundZone, ulong hintLotGuid = 0)
         {
-            // 1. Primary: exact 2D XZ polygon + dynamic per-floor [floorY, ceilingY) interval across candidate lots.
+            // 1. Primary: exact 2D XZ AABB + cached flat polygon + dynamic per-floor [floorY, ceilingY) interval.
             // Completely independent of physics colliders (which Paralives disables on upper floors when viewing lower floors)
-            // and adapts automatically to any wall/floor height on every building.
+            // and skips all non-overlapping lots & 3D physics raycasts on outdoor/vanilla coordinates.
             foundZone = null;
             lotGuid = 0;
 
-            var candidateLots = new List<ulong>(4);
+            float x = worldPos.x;
+            float z = worldPos.z;
+
+            _scratchCandidateLots.Clear();
             ulong canonicalHint = ResolveCanonicalLotGuid(hintLotGuid);
             if (canonicalHint != 0)
-                candidateLots.Add(canonicalHint);
+                _scratchCandidateLots.Add(canonicalHint);
 
             if (LotManager.Instance != null)
             {
                 ulong posLot = ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(worldPos));
-                if (posLot != 0 && !candidateLots.Contains(posLot))
-                    candidateLots.Add(posLot);
+                if (posLot != 0 && !_scratchCandidateLots.Contains(posLot))
+                    _scratchCandidateLots.Add(posLot);
             }
 
             var configuredLots = Plugin.SaveService.CurrentState?.Lots;
@@ -149,38 +152,58 @@ namespace ParaEstate.Services
             {
                 foreach (var kvp in configuredLots)
                 {
-                    if (kvp.Value != null && kvp.Value.IsMultiPropertyEnabled && !candidateLots.Contains(kvp.Key))
-                        candidateLots.Add(kvp.Key);
+                    if (kvp.Value != null && kvp.Value.IsMultiPropertyEnabled && !_scratchCandidateLots.Contains(kvp.Key))
+                        _scratchCandidateLots.Add(kvp.Key);
                 }
             }
 
             ZoneWallObject? bestZone = null;
             ulong bestLotGuid = 0;
             float bestScore = float.MaxValue;
+            float bestArea = float.MaxValue;
+            bool insideAnyCandidateLotBounds = false;
 
-            for (int c = 0; c < candidateLots.Count; c++)
+            for (int c = 0; c < _scratchCandidateLots.Count; c++)
             {
-                ulong candLot = candidateLots[c];
-                var zones = GetLotWallZones(candLot);
-                for (int i = 0; i < zones.Count; i++)
+                ulong candLot = _scratchCandidateLots[c];
+                var geom = GetOrBuildLotGeometry(candLot);
+                if (geom == null || !geom.HasBounds)
+                    continue;
+
+                if (x < geom.MinX || x > geom.MaxX || z < geom.MinZ || z > geom.MaxZ)
+                    continue;
+
+                insideAnyCandidateLotBounds = true;
+                var zoneBounds = geom.ZoneBounds;
+                for (int i = 0; i < zoneBounds.Length; i++)
                 {
-                    var zone = zones[i];
-                    if (!IsPointInsideZoneXZ(zone, worldPos.x, worldPos.z))
+                    var zb = zoneBounds[i];
+                    if (zb.Zone == null)
                         continue;
 
-                    float floorY = GetZoneFloorWorldY(zone);
-                    float roomHeight = GetZoneRoomHeight(zone, floorY);
-                    float heightAboveFloor = worldPos.y - floorY;
-
-                    // Point must lie strictly within this room's actual vertical span (small 0.45m tolerance below floor for steps/rugs).
-                    if (heightAboveFloor < -0.45f || heightAboveFloor >= roomHeight - 0.05f)
+                    if (x < zb.MinX || x > zb.MaxX || z < zb.MinZ || z > zb.MaxZ)
                         continue;
 
-                    float score = heightAboveFloor >= 0f ? heightAboveFloor : Mathf.Abs(heightAboveFloor) + 1.0f;
-                    if (score < bestScore)
+                    float heightAboveFloor = worldPos.y - zb.FloorY;
+                    if (heightAboveFloor < -0.45f || heightAboveFloor >= zb.RoomHeight - 0.05f)
+                        continue;
+
+                    if (!IsPointInsidePolyXZ(zb.PolyXZ, x, z))
+                        continue;
+
+                    // NavMesh corners and floor-snapped positions can sit a few centimeters below the rendered
+                    // platform TopRenderer Y (e.g. -0.02m .. -0.08m). Avoid applying the +1.0m below-floor
+                    // penalty within [-0.12m, 0) so a crawlspace/lower floor cannot outscore the actual floor.
+                    float score = heightAboveFloor >= -0.12f
+                        ? Mathf.Abs(heightAboveFloor)
+                        : Mathf.Abs(heightAboveFloor) + 1.0f;
+                    // Tie-break equal-elevation nested island rooms by smaller SurfaceArea.
+                    if (score < bestScore - 0.05f ||
+                        (Mathf.Abs(score - bestScore) <= 0.05f && zb.SurfaceArea < bestArea))
                     {
                         bestScore = score;
-                        bestZone = zone;
+                        bestArea = zb.SurfaceArea;
+                        bestZone = zb.Zone;
                         bestLotGuid = candLot;
                     }
                 }
@@ -192,6 +215,10 @@ namespace ParaEstate.Services
                 lotGuid = bestLotGuid;
                 return true;
             }
+
+            // Skip expensive 3D physics raycast when point is outside all candidate multi-property lot bounds.
+            if (!insideAnyCandidateLotBounds && canonicalHint == 0)
+                return false;
 
             // 2. Fallback: native Paralives vertical raycast validated against the hit zone's actual room height.
             try
@@ -224,6 +251,28 @@ namespace ParaEstate.Services
             return false;
         }
 
+        private static bool IsPointInsidePolyXZ(Vector2[] poly, float x, float z)
+        {
+            int count = poly.Length;
+            if (count < 3)
+                return false;
+
+            bool inside = false;
+            for (int i = 0, j = count - 1; i < count; j = i++)
+            {
+                Vector2 pi = poly[i];
+                Vector2 pj = poly[j];
+
+                if (((pi.y > z) != (pj.y > z)) &&
+                    (x < (pj.x - pi.x) * (z - pi.y) / (pj.y - pi.y) + pi.x))
+                {
+                    inside = !inside;
+                }
+            }
+
+            return inside;
+        }
+
         public static bool IsPointInsideZoneXZ(ZoneWallObject zone, float x, float z)
         {
             return IsPointInsideZoneObjectXZ(zone, x, z);
@@ -248,7 +297,7 @@ namespace ParaEstate.Services
                 Vector3 pj = nodeJ.Position;
 
                 bool intersect = ((pi.z > z) != (pj.z > z)) &&
-                    (x < (pj.x - pi.x) * (z - pi.z) / ((pj.z - pi.z) + 1e-6f) + pi.x);
+                    (x < (pj.x - pi.x) * (z - pi.z) / (pj.z - pi.z) + pi.x);
                 if (intersect)
                     inside = !inside;
             }

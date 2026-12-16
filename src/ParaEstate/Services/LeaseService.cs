@@ -232,6 +232,7 @@ namespace ParaEstate.Services
                 candidate.Data.Money < minimumBuffer)
             {
                 candidate.Data.Money = minimumBuffer;
+                candidate.IsSaveDirty = true;
             }
 
             return TryRentUnit(lotGuid, unit, candidateHouseholdGuid, out message, freeSandboxAssign: false);
@@ -716,6 +717,7 @@ namespace ParaEstate.Services
                 return false;
 
             hh.Data.Money -= amount;
+            hh.IsSaveDirty = true;
             return true;
         }
 

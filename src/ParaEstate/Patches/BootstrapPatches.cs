@@ -93,7 +93,8 @@ namespace ParaEstate.Patches
         {
             Plugin.ZoneRegistry.Clear();
             OwnershipAndPrivacyPatches.InvalidateOwnedLotsSync();
-            string? saveName = SavedGameManager.Instance?.CurrentSavedGame?.FileNameNoExtension;
+            string? saveName = (AssetManager.Instance?.GetAsset(savedGameGUID) as AssetSavedGame)?.FileNameNoExtension
+                ?? SavedGameManager.Instance?.CurrentSavedGame?.FileNameNoExtension;
             Plugin.SaveService.LoadForSave(savedGameGUID, saveName);
             Plugin.NewGamePresets.OnSaveLoading(isNewGame);
             if (isNewGame)

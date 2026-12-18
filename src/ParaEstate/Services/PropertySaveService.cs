@@ -29,9 +29,16 @@ namespace ParaEstate.Services
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(rawSaveName) && savedGameGuid != 0)
+            {
+                rawSaveName = (AssetManager.Instance?.GetAsset(savedGameGuid) as AssetSavedGame)?.FileNameNoExtension;
+            }
+
             if (string.IsNullOrWhiteSpace(rawSaveName) && SavedGameManager.Instance?.CurrentSavedGame != null)
             {
-                rawSaveName = SavedGameManager.Instance.CurrentSavedGame.FileNameNoExtension;
+                var current = SavedGameManager.Instance.CurrentSavedGame;
+                if (savedGameGuid == 0 || current.GUID == savedGameGuid)
+                    rawSaveName = current.FileNameNoExtension;
             }
 
             string exactSlotKey = ModPaths.NormalizeSaveSlotKey(rawSaveName, savedGameGuid, stripAutosaveSuffix: false);
@@ -64,6 +71,17 @@ namespace ParaEstate.Services
                 {
                     path = legacyFolderPath;
                     Plugin.Log.LogInfo($"Migrating legacy save sidecar from '{legacyFolderPath}' to ModData/ParaEstate on next save.");
+                }
+            }
+
+            // Fallback: if rawSaveName couldn't be resolved yet, scan SaveDataDirectory for a sidecar matching SavedGameGuid.
+            if (!File.Exists(path) && savedGameGuid != 0 && string.IsNullOrWhiteSpace(rawSaveName))
+            {
+                string? matchedPath = FindSidecarByGuid(savedGameGuid);
+                if (!string.IsNullOrEmpty(matchedPath))
+                {
+                    path = matchedPath!;
+                    exactSlotKey = Path.GetFileNameWithoutExtension(path);
                 }
             }
 
@@ -209,6 +227,46 @@ namespace ParaEstate.Services
                 CurrentState.Lots[lotGuid] = lotData;
             }
             return lotData;
+        }
+
+        private static string? FindSidecarByGuid(ulong savedGameGuid)
+        {
+            try
+            {
+                if (!Directory.Exists(ModPaths.SaveDataDirectory))
+                    return null;
+
+                string? bestMatch = null;
+                DateTime bestWriteTime = DateTime.MinValue;
+
+                foreach (string file in Directory.GetFiles(ModPaths.SaveDataDirectory, "*.json"))
+                {
+                    try
+                    {
+                        string json = File.ReadAllText(file);
+                        var state = JsonConvert.DeserializeObject<SaveMultiPropertyState>(json, JsonSettings);
+                        if (state != null && state.SavedGameGuid == savedGameGuid)
+                        {
+                            DateTime writeTime = File.GetLastWriteTimeUtc(file);
+                            if (writeTime > bestWriteTime)
+                            {
+                                bestWriteTime = writeTime;
+                                bestMatch = file;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed or unrelated JSON files
+                    }
+                }
+
+                return bestMatch;
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }

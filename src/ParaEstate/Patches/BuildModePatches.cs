@@ -88,29 +88,23 @@ namespace ParaEstate.Patches
             return true;
         }
 
-        internal static bool OnDeleteSplitSegmentPrefix(MessageDeleteSplitSegment message)
-        {
-            if (message?.SegmentToSplit == null)
-                return true;
-
-            var player = BuildPermissionService.ResolvePlayer(message.PlayerIndex);
-            if (!Plugin.BuildPermissions.CanModifyWallStructure(message.SegmentToSplit, player, out string? reason))
-            {
-                Plugin.BuildPermissions.NotifyBlocked(reason);
-                Plugin.Log.LogInfo($"[BuildMode] Blocked MessageDeleteSplitSegment on segment #{message.SegmentToSplit.InstanceID}");
-                return false;
-            }
-
-            Plugin.ZoneRegistry.NotifyWallAboutToBeDeleted(message.SegmentToSplit);
-            return true;
-        }
-
         internal static bool OnChangeSegmentHeightPrefix(MessageChangeSegmentHeight message)
         {
             if (message?.SegmentToChange == null)
                 return true;
 
             var player = BuildPermissionService.ResolvePlayer(message.PlayerIndex);
+            ulong lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(message.SegmentToChange.LotPlacedOnGUID);
+
+            // ChangeSegmentHeightEvent invokes WallHeightManager.SetWallHeight for the entire
+            // (lot, cluster, layer) storey, altering exterior walls and neighboring units.
+            if (Plugin.BuildPermissions.ShouldEnforceBuildRestrictions(lotGuid, player, out _, out _))
+            {
+                Plugin.BuildPermissions.NotifyBlocked(Loc.T("build.floor_wall_height_locked"));
+                Plugin.Log.LogInfo($"[BuildMode] Blocked floor-wide MessageChangeSegmentHeight on lot {lotGuid}, segment #{message.SegmentToChange.InstanceID}");
+                return false;
+            }
+
             if (!Plugin.BuildPermissions.CanModifyWallStructure(message.SegmentToChange, player, out string? reason))
             {
                 Plugin.BuildPermissions.NotifyBlocked(reason);
@@ -279,12 +273,16 @@ namespace ParaEstate.Patches
             }
 
             // Otherwise check the 3D position under the node cursor (or snapped node).
-            var cursorPos = player.NodeCursor?.StickToNode != null
-                ? player.NodeCursor.StickToNode.Position
+            var stickNode = player.NodeCursor?.StickToNode;
+            var cursorPos = stickNode != null
+                ? stickNode.Position
                 : player.CurrentObjectRaycastWorldPosition;
 
+            int? explicitFloorLayer = stickNode != null ? stickNode.Layer : null;
+            ulong explicitLotGuid = stickNode != null ? stickNode.LotPlacedOnGUID : 0;
+
             if (cursorPos != UnityEngine.Vector3.zero &&
-                !Plugin.BuildPermissions.CanBuildAtWorldPosition(cursorPos, player, out string? reason))
+                !Plugin.BuildPermissions.CanBuildAtWorldPosition(cursorPos, player, out string? reason, explicitFloorLayer, explicitLotGuid))
             {
                 if (player.NodeCursor != null)
                     player.NodeCursor.PositionIllegal = true;

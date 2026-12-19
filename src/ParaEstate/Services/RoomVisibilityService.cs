@@ -918,8 +918,11 @@ namespace ParaEstate.Services
                 }
             }
 
-            // 1e. Catch interior stair railings / standalone fences & fence posts sitting inside darkened zones
-            //     (e.g. wooden railing around a stairwell opening that isn't part of the room's outer contour).
+            // 1e. Catch standalone interior half-walls, divider walls, stair railings/fences & fence posts
+            //     sitting entirely inside darkened zones (not part of a room's outer boundary).
+            //     Requires matching lot + floor layer, excludes any boundary wall touching a visible zone
+            //     via ZoneRegistry.TryGetWallSides, and verifies +/-0.20m perpendicular probes both fall
+            //     inside darkened zones on that same floor.
             var segMgr = SegmentManager.Instance;
             if (segMgr != null && _darkenedLiveLots.Count > 0)
             {
@@ -929,10 +932,30 @@ namespace ParaEstate.Services
                     if (lotSegments == null)
                         continue;
 
+                    ulong canonicalLot = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
+
                     for (int i = 0; i < lotSegments.Count; i++)
                     {
-                        if (lotSegments[i] is not SegmentWallObject wall || wall.WallSections == null)
+                        if (lotSegments[i] is not SegmentWallObject wall ||
+                            wall.WallSections == null ||
+                            wall.NodeA == null ||
+                            wall.NodeB == null)
+                        {
                             continue;
+                        }
+
+                        // Skip any wall mapped as a boundary touching outside or a non-darkened zone.
+                        if (canonicalLot != 0 &&
+                            Plugin.ZoneRegistry.TryGetWallSides(canonicalLot, wall.InstanceID, out var sides) &&
+                            sides != null)
+                        {
+                            bool bothSidesDark =
+                                sides.ZoneOnSideA.HasValue && sides.ZoneOnSideB.HasValue &&
+                                _zones.ContainsKey(sides.ZoneOnSideA.Value) &&
+                                _zones.ContainsKey(sides.ZoneOnSideB.Value);
+                            if (!bothSidesDark)
+                                continue;
+                        }
 
                         bool anyFenceSection = wall.IsFence();
                         if (!anyFenceSection)
@@ -947,28 +970,85 @@ namespace ParaEstate.Services
                             }
                         }
 
-                        if (!anyFenceSection || wall.NodeA == null || wall.NodeB == null)
+                        int wallLayer = wall.NodeA.Layer;
+                        Vector3 posA = wall.NodeA.Position;
+                        Vector3 posB = wall.NodeB.Position;
+                        float midX = (posA.x + posB.x) * 0.5f;
+                        float midZ = (posA.z + posB.z) * 0.5f;
+                        Vector3 segDir = new(posB.x - posA.x, 0f, posB.z - posA.z);
+
+                        DarkenedZoneState? innerZone;
+                        if (segDir.sqrMagnitude > 1e-6f)
+                        {
+                            segDir.Normalize();
+                            Vector3 perp = new(-segDir.z, 0f, segDir.x);
+                            bool leftDark = TryFindDarkenedZoneOnFloor(lotGuid, wallLayer, midX + perp.x * 0.20f, midZ + perp.z * 0.20f, out var leftZone) && leftZone != null;
+                            bool rightDark = TryFindDarkenedZoneOnFloor(lotGuid, wallLayer, midX - perp.x * 0.20f, midZ - perp.z * 0.20f, out var rightZone) && rightZone != null;
+                            if (!leftDark || !rightDark)
+                                continue;
+
+                            innerZone = leftZone ?? rightZone;
+                        }
+                        else
+                        {
+                            if (!TryFindDarkenedZoneOnFloor(lotGuid, wallLayer, midX, midZ, out innerZone) || innerZone == null)
+                                continue;
+                        }
+
+                        if (innerZone?.Zone == null)
                             continue;
 
-                        Vector3 mid = (wall.NodeA.Position + wall.NodeB.Position) * 0.5f;
-                        if (!TryFindDarkenedZoneFast2D(mid + Vector3.up * 0.25f, out var fenceZone) || fenceZone == null)
-                            continue;
+                        int innerZoneId = innerZone.Zone.InstanceID;
+                        bool suppressLightsHere = innerZone.CurrentDarkness >= 0.2f || innerZone.TargetDarkness >= 0.5f;
 
-                        int fZoneId = fenceZone.Zone.InstanceID;
                         for (int ws = 0; ws < wall.WallSections.Count; ws++)
                         {
                             var sec = wall.WallSections[ws];
-                            if (sec?.Fence?.MeshRenderer != null)
-                                RegisterOrTouchRenderer(sec.Fence.MeshRenderer, fZoneId, ownerItem: null, isItemRenderer: true);
+                            if (sec == null)
+                                continue;
+
+                            if (sec.SideA?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(sec.SideA.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
+
+                            if (sec.SideB?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(sec.SideB.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
+
+                            if (sec.Top?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(sec.Top.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
+
+                            if (sec.Fence?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(sec.Fence.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: true);
+
+                            if (sec.ItemsOnThis != null)
+                            {
+                                for (int k = 0; k < sec.ItemsOnThis.Count; k++)
+                                    CollectItemRecursive(sec.ItemsOnThis[k], innerZoneId, suppressLightsHere, depth: 0);
+                            }
                         }
 
-                        var postA = wall.NodeA.GetComponentInChildren<FencePostObject>(true)?.GetFenceMeshRenderer();
-                        if (postA != null)
-                            RegisterOrTouchRenderer(postA, fZoneId, ownerItem: null, isItemRenderer: true);
+                        var outlineSec = wall.OutlineSection;
+                        if (outlineSec != null)
+                        {
+                            if (outlineSec.SideA?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(outlineSec.SideA.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
 
-                        var postB = wall.NodeB.GetComponentInChildren<FencePostObject>(true)?.GetFenceMeshRenderer();
-                        if (postB != null)
-                            RegisterOrTouchRenderer(postB, fZoneId, ownerItem: null, isItemRenderer: true);
+                            if (outlineSec.SideB?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(outlineSec.SideB.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
+
+                            if (outlineSec.Top?.MeshRenderer != null)
+                                RegisterOrTouchRenderer(outlineSec.Top.MeshRenderer, innerZoneId, ownerItem: null, isItemRenderer: false, isWallSurface: true);
+                        }
+
+                        if (anyFenceSection)
+                        {
+                            var postA = wall.NodeA.GetComponentInChildren<FencePostObject>(true)?.GetFenceMeshRenderer();
+                            if (postA != null)
+                                RegisterOrTouchRenderer(postA, innerZoneId, ownerItem: null, isItemRenderer: true);
+
+                            var postB = wall.NodeB.GetComponentInChildren<FencePostObject>(true)?.GetFenceMeshRenderer();
+                            if (postB != null)
+                                RegisterOrTouchRenderer(postB, innerZoneId, ownerItem: null, isItemRenderer: true);
+                        }
                     }
                 }
             }
@@ -1232,6 +1312,25 @@ namespace ParaEstate.Services
         /// <summary>
         /// Fast zero-raycast lookup testing only currently tracked darkened zones via 2D XZ polygon + vertical band.
         /// </summary>
+        private bool TryFindDarkenedZoneOnFloor(ulong liveLotGuid, int layer, float x, float z, out DarkenedZoneState? match)
+        {
+            match = null;
+            foreach (var kvp in _zones)
+            {
+                var st = kvp.Value;
+                if (st.Zone == null || st.LiveLotGuid != liveLotGuid || st.Zone.Layer != layer)
+                    continue;
+
+                if (ZoneRegistryService.IsPointInsideZoneXZ(st.Zone, x, z))
+                {
+                    match = st;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private bool TryFindDarkenedZoneFast2D(Vector3 worldPos, out DarkenedZoneState? match)
         {
             match = null;

@@ -15,6 +15,7 @@ LocalPaths.user.props
 docs/
 tools/
 .agents/
+GEMINI.md
 __pycache__/
 *.pyc
 

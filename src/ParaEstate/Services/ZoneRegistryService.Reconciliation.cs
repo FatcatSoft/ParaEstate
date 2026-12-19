@@ -327,7 +327,7 @@ namespace ParaEstate.Services
 
             if (changed)
             {
-                RebuildAnchorsForLot(lotData, liveZones);
+                RebuildAnchorsForLot(lotData, liveZones, preserveEmptyUnitAnchors: true);
                 Plugin.Log.LogDebug($"Reconciled zone IDs for lot {lotGuid}.");
             }
         }
@@ -418,12 +418,18 @@ namespace ParaEstate.Services
             return inside;
         }
 
-        private static void RebuildAnchorsForLot(LotMultiPropertyData lotData, List<ZoneWallObject> liveZones)
+        private static void RebuildAnchorsForLot(
+            LotMultiPropertyData lotData,
+            List<ZoneWallObject> liveZones,
+            bool preserveEmptyUnitAnchors = false)
         {
             var zonesById = liveZones.ToDictionary(z => z.InstanceID);
 
             foreach (var unit in lotData.Units)
             {
+                if (preserveEmptyUnitAnchors && unit.ZoneInstanceIds.Count == 0 && unit.FallbackAnchors.Count > 0)
+                    continue;
+
                 unit.FallbackAnchors.Clear();
                 foreach (int id in unit.ZoneInstanceIds)
                 {

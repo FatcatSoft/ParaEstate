@@ -192,6 +192,7 @@
   "build.decorations_own_walls_only": "Build blocked: you can only hang decorations on your own walls (or their exterior/common side).",
   "build.items_own_unit_or_common": "Build blocked: you can only place or edit items in your unit or common spaces on your floor.",
   "build.no_bulldoze_partial_lot": "Build blocked: you cannot bulldoze a multi-property lot you only partially own.",
+  "build.floor_wall_height_locked": "Build blocked: floor wall height cannot be changed in a multi-property building.",
   "ownership.common_cannot_buy": "Common areas cannot be purchased individually.",
   "ownership.no_active_household_buy": "No active household available to buy this unit.",
   "ownership.already_owns_unit": "This household already owns this unit.",

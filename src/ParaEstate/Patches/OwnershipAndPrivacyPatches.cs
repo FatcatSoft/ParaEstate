@@ -13,6 +13,8 @@ namespace ParaEstate.Patches
     internal static class OwnershipAndPrivacyPatches
     {
         private static readonly NavMeshPath SharedCheckPath = new();
+        [System.ThreadStatic]
+        private static AssetCharacter? _activeItemFinderCharacter;
         private static int _ownershipSyncVersion = 1;
         private static int _lastSyncedOwnershipVersion = -1;
         private static ulong _lastSyncedHouseholdGuid;
@@ -276,6 +278,44 @@ namespace ParaEstate.Patches
             }
         }
 
+        internal static void OnFindNearestItemSlotPrefix(
+            ItemFinderRuleManager.ItemFinderParams itemFinderParams,
+            out AssetCharacter? __state)
+        {
+            __state = _activeItemFinderCharacter;
+            if (itemFinderParams.AssetCharacter != null)
+                _activeItemFinderCharacter = itemFinderParams.AssetCharacter;
+        }
+
+        internal static void OnFindNearestItemSlotFinalizer(AssetCharacter? __state)
+        {
+            _activeItemFinderCharacter = __state;
+        }
+
+        internal static void OnGetItemsMatchingRuleInLotPostfix(AssetLot? lot, List<int>? itemsFound)
+        {
+            var character = _activeItemFinderCharacter;
+            if (character == null || lot == null || itemsFound == null || itemsFound.Count == 0 || ItemManager.Instance == null)
+                return;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lot.GUID);
+            if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(canonical, out var lotData) ||
+                lotData == null || !lotData.IsMultiPropertyEnabled)
+            {
+                return;
+            }
+
+            var itemMgr = ItemManager.Instance;
+            for (int i = itemsFound.Count - 1; i >= 0; i--)
+            {
+                var item = itemMgr.GetItemByInstanceID(itemsFound[i]);
+                if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItem(character, item))
+                {
+                    itemsFound.RemoveAt(i);
+                }
+            }
+        }
+
         internal static void OnCanPathfindTo(AssetCharacter characterAsset, int itemInstanceId, ref bool __result)
         {
             if (!__result || characterAsset == null || ItemManager.Instance == null)
@@ -318,7 +358,9 @@ namespace ParaEstate.Patches
             if (assetCharacter == null || !Plugin.ZoneRegistry.IsPointNearAnyMultiPropertyLotXZ(targetPosition))
                 return true;
 
-            if (!Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
+            if (!Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition) &&
+                !(assetCharacter.Data != null &&
+                  Plugin.AccessControl.IsCharacterExitingRestrictedZoneVia(assetCharacter, assetCharacter.Data.Position, targetPosition)))
             {
                 Plugin.LogVerboseInfo($"[AccessControl] Blocked CanCharacterFindPath for {assetCharacter.GUID} -> {targetPosition}");
                 __result = false;
@@ -363,9 +405,15 @@ namespace ParaEstate.Patches
         {
             if (assetCharacter != null &&
                 Plugin.ZoneRegistry.IsPointNearAnyMultiPropertyLotXZ(targetPosition) &&
-                !Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition))
+                !Plugin.AccessControl.CanCharacterAccessPosition(assetCharacter, targetPosition) &&
+                !(assetCharacter.Data != null &&
+                  Plugin.AccessControl.IsCharacterExitingRestrictedZoneVia(assetCharacter, assetCharacter.Data.Position, targetPosition)))
             {
-                Plugin.LogVerboseInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} -> {targetPosition}");
+                if (Plugin.Settings?.VerboseLogging?.Value == true)
+                {
+                    string reason = Plugin.AccessControl.GetAccessDenialReason(assetCharacter, targetPosition, null) ?? "n/a";
+                    Plugin.LogVerboseInfo($"[AccessControl] Blocked GetCharacterPath for {assetCharacter.GUID} -> {targetPosition} (reason='{reason}')");
+                }
 
                 // Cancel the blocked head interaction and clear pathfinding for both NPCs and player characters
                 // so nobody ever enters an infinite "Unreachable location!" retry loop (e.g. if a guest pass expired mid-walk).
@@ -472,14 +520,20 @@ namespace ParaEstate.Patches
                 var targetItem = ItemManager.Instance.GetItemByInstanceID(target.ItemInstanceID);
                 if (targetItem != null && !Plugin.AccessControl.CanCharacterUseItem(character, targetItem))
                 {
-                    Plugin.LogVerboseInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter item #{target.ItemInstanceID} for {character.GUID}");
+                    if (Plugin.Settings?.VerboseLogging?.Value == true)
+                    {
+                        string reason = Plugin.AccessControl.GetAccessDenialReason(character, targetItem.transform.position, targetItem, newInteractionValues.LotGUID) ?? "n/a";
+                        Plugin.LogVerboseInfo($"[AccessControl] Blocked AddToInteractionQueueOfCharacter item #{target.ItemInstanceID} '{targetItem.name}' interaction={newInteractionValues.InteractionSettingGUID} for {character.GUID} (reason='{reason}')");
+                    }
                     __result = null;
                     return false;
                 }
             }
 
             if (target.WorldPosition != Vector3.zero &&
-                !Plugin.AccessControl.CanCharacterAccessPosition(character, target.WorldPosition, newInteractionValues.LotGUID))
+                !Plugin.AccessControl.CanCharacterAccessPosition(character, target.WorldPosition, newInteractionValues.LotGUID) &&
+                !(character.Data != null &&
+                  Plugin.AccessControl.IsCharacterExitingRestrictedZoneVia(character, character.Data.Position, target.WorldPosition)))
             {
                 // If a position-only interaction (e.g. GoToWork, rabbit hole entry, or TownAutonomy)
                 // picked a random coordinate inside a locked unit, redirect employees to the lot's
@@ -573,6 +627,55 @@ namespace ParaEstate.Patches
         /// random spot on the whole lot (e.g. a downstairs open commercial shop or a locked neighbor's apartment).
         /// Here we return a guaranteed walkable, same-floor point strictly inside the character's Residential unit.
         /// </summary>
+        internal static void OnNpcPickerInviteCharactersPrefix(
+            List<AssetCharacter>? selection,
+            ulong lotGUID)
+        {
+            if (selection == null || selection.Count == 0 || lotGUID == 0)
+                return;
+
+            ulong activeHh = HouseholdManager.Instance?.CurrentHouseholdGUID ?? 0;
+            if (activeHh == 0)
+                return;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGUID);
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || !lots.TryGetValue(canonical, out var lotData) || lotData == null || !lotData.IsMultiPropertyEnabled)
+                return;
+
+            // Prefer the active household's Primary Home residential unit on this lot.
+            Models.PropertyUnit? hostUnit = null;
+            var primaryHomes = Plugin.SaveService?.CurrentState?.PrimaryHomes;
+            if (primaryHomes != null &&
+                primaryHomes.TryGetValue(activeHh, out var pref) &&
+                pref != null &&
+                !string.IsNullOrEmpty(pref.UnitId) &&
+                Plugin.ZoneRegistry.ResolveCanonicalLotGuid(pref.LotGuid) == canonical)
+            {
+                hostUnit = lotData.Units.Find(u =>
+                    u.UnitId == pref.UnitId &&
+                    u.Category == Models.UnitCategory.Residential &&
+                    u.GetEffectiveControllerHouseholdGuid() == activeHh);
+            }
+
+            hostUnit ??= lotData.Units.Find(u =>
+                u.Category == Models.UnitCategory.Residential &&
+                u.GetEffectiveControllerHouseholdGuid() == activeHh);
+
+            if (hostUnit == null)
+                return;
+
+            for (int i = 0; i < selection.Count; i++)
+            {
+                var guest = selection[i];
+                if (guest == null || Services.AccessControlService.GetCharacterHouseholdGuid(guest) == activeHh)
+                    continue;
+
+                Plugin.AccessControl.GrantGuestPass(canonical, hostUnit.UnitId, guest.GUID);
+                Plugin.LogVerboseInfo($"[AccessControl] Granted phone-invite guest pass for {guest.GUID} -> unit '{hostUnit.DisplayName}' on lot {canonical}");
+            }
+        }
+
         internal static bool OnFindRandomPositionInLotPrefix(
             AssetCharacter character,
             AssetLot lot,
@@ -606,6 +709,15 @@ namespace ParaEstate.Patches
             {
                 __result = (PathfindingManager.FindRandomPositionInLotResult.Success, unitPos);
                 Plugin.LogVerboseInfo($"[AccessControl] FindRandomPositionInLot -> Residential unit for {character.GUID} on lot {rawLotGuid} at {unitPos}");
+                return false;
+            }
+
+            // 2b. Invited guests with an active guest pass: route straight to the host unit's entry room
+            //     (never landing in a downstairs Commercial venue on a mixed-use lot).
+            if (Plugin.AccessControl.TryGetGuestInvitedUnitPointOnLot(character, rawLotGuid, out Vector3 guestUnitPos))
+            {
+                __result = (PathfindingManager.FindRandomPositionInLotResult.Success, guestUnitPos);
+                Plugin.LogVerboseInfo($"[AccessControl] FindRandomPositionInLot -> Guest invited unit for {character.GUID} on lot {rawLotGuid} at {guestUnitPos}");
                 return false;
             }
 
@@ -657,6 +769,11 @@ namespace ParaEstate.Patches
                     data.Interaction.LotGUID = homeLotGuid;
 
                 Plugin.LogVerboseInfo($"[AccessControl] Adjusted InjectInsideLotPosition for {character.GUID} -> lot {homeLotGuid} pos {homePos}");
+            }
+            else if (isMultiLot && Plugin.AccessControl.TryGetGuestInvitedUnitPointOnLot(character, lotGuid, out Vector3 guestPos))
+            {
+                data.Interaction.ClickedWorldPosition = guestPos;
+                Plugin.LogVerboseInfo($"[AccessControl] Adjusted InjectInsideLotPosition for invited guest {character.GUID} -> lot {lotGuid} pos {guestPos}");
             }
         }
 

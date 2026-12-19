@@ -192,6 +192,7 @@
   "build.decorations_own_walls_only": "Costruzione bloccata: puoi appendere decorazioni solo sui tuoi muri (o sul loro lato esterno/comune).",
   "build.items_own_unit_or_common": "Costruzione bloccata: puoi posizionare o modificare oggetti solo nella tua unità o negli spazi comuni del tuo piano.",
   "build.no_bulldoze_partial_lot": "Costruzione bloccata: non puoi radere al suolo un lotto multi-proprietà che possiedi solo in parte.",
+  "build.floor_wall_height_locked": "Costruzione bloccata: non puoi modificare l'altezza dei muri di tutto il piano in un condominio.",
   "ownership.common_cannot_buy": "Le aree comuni non possono essere acquistate singolarmente.",
   "ownership.no_active_household_buy": "Nessuna famiglia attiva disponibile per acquistare questa unità.",
   "ownership.already_owns_unit": "Questa famiglia possiede già questa unità.",

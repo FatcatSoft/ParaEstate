@@ -119,7 +119,12 @@ $shaPath = "$zipPath.sha256"
 Set-Content -Path $shaPath -Value "$hash  $zipName" -Encoding ASCII
 
 # 6. Generate release notes (formatted for UpdateCheckerService)
+# Pull granular fix/feature commit titles from dev since the previous release bump,
+# without polluting main's linear squash-merged history or leaking dev commit hashes.
 $prevTag = $null
+try {
+    git fetch --tags --quiet 2>$null
+} catch {}
 try {
     $tags = git tag --sort=-creatordate 2>$null
     if ($tags) {
@@ -128,15 +133,63 @@ try {
 } catch {}
 
 $commitList = ""
+$devRef = $null
 try {
-    if ($prevTag) {
-        $commitList = (git log "$prevTag..HEAD" --pretty=format:"- %s (%h)" 2>$null) -join "`n"
-    } else {
-        $commitList = (git log -n 20 --pretty=format:"- %s (%h)" 2>$null) -join "`n"
+    git rev-parse --verify --quiet "dev" | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $devRef = "dev"
     }
 } catch {}
-if ([string]::IsNullOrWhiteSpace($commitList)) {
-    $commitList = "- Initial packaged release."
+
+$rawSubjects = @()
+try {
+    if ($devRef) {
+        $baseCommit = $null
+        if ($prevTag) {
+            $prevEsc = [regex]::Escape($prevTag.TrimStart('v'))
+            $hit = git log $devRef --no-merges --pretty=format:"%H%x09%s" 2>$null |
+                Where-Object { $_ -match "\tbump\s+to\s+v?$prevEsc\b" -or $_ -match "\tBump\s+version\s+to\s+v?$prevEsc\b" -or $_ -match "\bRelease\s+v?$prevEsc\b" } |
+                Select-Object -First 1
+            if ($hit) {
+                $baseCommit = ($hit -split "`t")[0]
+            }
+        }
+
+        if (-not $baseCommit) {
+            # Fallback: find the previous version-bump commit strictly older than HEAD's version bump (if any).
+            $bumps = @(git log $devRef --no-merges --pretty=format:"%H%x09%s" 2>$null |
+                Where-Object { $_ -match "\tBump\s+version\s+to\s+v?\d+\.\d+\.\d+" })
+            $currentEsc = [regex]::Escape($version)
+            $otherBump = $bumps | Where-Object { $_ -notmatch "v?$currentEsc\b" } | Select-Object -First 1
+            if ($otherBump) {
+                $baseCommit = ($otherBump -split "`t")[0]
+            }
+        }
+
+        if ($baseCommit) {
+            $rawSubjects = @(git log "$baseCommit..$devRef" --no-merges --pretty=format:"%s" 2>$null)
+        } else {
+            $rawSubjects = @(git log -n 20 $devRef --no-merges --pretty=format:"%s" 2>$null)
+        }
+    } elseif ($prevTag) {
+        $rawSubjects = @(git log "$prevTag..HEAD" --no-merges --pretty=format:"%s" 2>$null)
+    } else {
+        $rawSubjects = @(git log -n 20 --no-merges --pretty=format:"%s" 2>$null)
+    }
+} catch {}
+
+$filteredSubjects = @($rawSubjects |
+    ForEach-Object { $_.Trim() } |
+    Where-Object {
+        -not [string]::IsNullOrWhiteSpace($_) -and
+        $_ -notmatch '^(Bump version to |Release v\d+\.\d+\.\d+|Merge |WIP\b)'
+    } |
+    ForEach-Object { "- $_" })
+
+if ($filteredSubjects.Count -gt 0) {
+    $commitList = $filteredSubjects -join "`n"
+} else {
+    $commitList = "- Maintenance and minor improvements."
 }
 
 $notesPath = Join-Path $distPath "RELEASE_NOTES-$tag.md"

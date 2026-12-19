@@ -20,7 +20,8 @@ namespace ParaEstate.Patches
                 MethodInfo? prefix = null,
                 MethodInfo? postfix = null,
                 string label = "",
-                PatchTier tier = PatchTier.Optional)
+                PatchTier tier = PatchTier.Optional,
+                MethodInfo? finalizer = null)
             {
                 if (target == null)
                 {
@@ -42,7 +43,8 @@ namespace ParaEstate.Patches
                     harmony.Patch(
                         target,
                         prefix != null ? new HarmonyMethod(prefix) : null,
-                        postfix != null ? new HarmonyMethod(postfix) : null);
+                        postfix != null ? new HarmonyMethod(postfix) : null,
+                        finalizer: finalizer != null ? new HarmonyMethod(finalizer) : null);
 
                     if (tier == PatchTier.Core)
                         report.CoreApplied++;
@@ -177,6 +179,23 @@ namespace ParaEstate.Patches
                 label: "ItemFinderRuleManager.CanPathfindTo");
 
             TryPatch(
+                AccessTools.Method(typeof(ItemFinderRuleManager), nameof(ItemFinderRuleManager.FindNearestPathableAndFreeItemSlot)),
+                prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnFindNearestItemSlotPrefix)),
+                finalizer: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnFindNearestItemSlotFinalizer)),
+                label: "ItemFinderRuleManager.FindNearestPathableAndFreeItemSlot");
+
+            TryPatch(
+                AccessTools.Method(typeof(ItemFinderRuleManager), nameof(ItemFinderRuleManager.FindNearestPathableAndFreeItemSlotOnLot)),
+                prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnFindNearestItemSlotPrefix)),
+                finalizer: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnFindNearestItemSlotFinalizer)),
+                label: "ItemFinderRuleManager.FindNearestPathableAndFreeItemSlotOnLot");
+
+            TryPatch(
+                AccessTools.Method(typeof(ItemFinderRuleManager), nameof(ItemFinderRuleManager.GetItemsMatchingItemFinderRuleInLot)),
+                postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetItemsMatchingRuleInLotPostfix)),
+                label: "ItemFinderRuleManager.GetItemsMatchingItemFinderRuleInLot");
+
+            TryPatch(
                 AccessTools.Method(typeof(ItemFinderRuleManager), nameof(ItemFinderRuleManager.GetNearestUsableSittingItemSlot)),
                 prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetNearestUsableSittingItemSlotPrefix)),
                 label: "ItemFinderRuleManager.GetNearestUsableSittingItemSlot");
@@ -192,6 +211,11 @@ namespace ParaEstate.Patches
                 prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetCharacterPathPrefix)),
                 postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetCharacterPathPostfix)),
                 label: "PathfindingManager.GetCharacterPath");
+
+            TryPatch(
+                AccessTools.Method(typeof(OpenNPCPickerAndInjectTownAutonomyRuleTargettingOwnLotProcessor), "OnUserSelectedCharacters"),
+                prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnNpcPickerInviteCharactersPrefix)),
+                label: "OpenNPCPickerAndInjectTownAutonomyRuleTargettingOwnLotProcessor.OnUserSelectedCharacters");
 
             TryPatch(
                 typeof(PathfindingManager)
@@ -314,10 +338,11 @@ namespace ParaEstate.Patches
                 prefix: AccessTools.Method(typeof(BuildModePatches), nameof(BuildModePatches.OnDeleteSegmentPrefix)),
                 label: "DeleteSegmentEvent.UpdateMessage");
 
-            TryPatch(
-                AccessTools.Method(typeof(DeleteSplitSegmentEvent), nameof(DeleteSplitSegmentEvent.UpdateMessage)),
-                prefix: AccessTools.Method(typeof(BuildModePatches), nameof(BuildModePatches.OnDeleteSplitSegmentPrefix)),
-                label: "DeleteSplitSegmentEvent.UpdateMessage");
+            // NOTE: Do NOT patch/block DeleteSplitSegmentEvent.UpdateMessage!
+            // MessageDeleteSplitSegment is only dispatched by SegmentManager.SplitSegmentInTwo/Three
+            // AFTER the replacement sub-segments have already been created (e.g. when snapping an
+            // interior partition wall to an owned boundary wall). Blocking it leaves overlapping
+            // segments in the wall graph, breaking room polygon detection and deleting the floor.
 
             TryPatch(
                 AccessTools.Method(typeof(ChangeSegmentHeightEvent), nameof(ChangeSegmentHeightEvent.UpdateMessage)),

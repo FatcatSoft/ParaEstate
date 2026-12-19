@@ -575,15 +575,22 @@ namespace ParaEstate.Services
         /// Checks whether a world position is inside a zone structurally owned by the active household
         /// (used for starting new interior wall segments).
         /// </summary>
-        public bool CanBuildAtWorldPosition(Vector3 worldPos, Player? player, out string? denialReason)
+        public bool CanBuildAtWorldPosition(
+            Vector3 worldPos,
+            Player? player,
+            out string? denialReason,
+            int? explicitFloorLayer = null,
+            ulong explicitLotGuid = 0)
         {
             denialReason = null;
             if (SandboxBuildAnywhere || (player != null && player.IsEditingTown))
                 return true;
 
-            ulong lotGuid = LotManager.Instance != null
-                ? Plugin.ZoneRegistry.ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(worldPos))
+            ulong lotGuid = explicitLotGuid != 0
+                ? Plugin.ZoneRegistry.ResolveCanonicalLotGuid(explicitLotGuid)
                 : 0;
+            if (lotGuid == 0 && LotManager.Instance != null)
+                lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(worldPos));
             if (lotGuid == 0 && player != null)
                 lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(player.CameraLookingAtLotGUID);
 
@@ -593,13 +600,43 @@ namespace ParaEstate.Services
             if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
                 return true;
 
-            if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(worldPos, out ulong foundLot, out var zone, lotGuid) &&
-                foundLot == lotGuid && zone != null)
+            ZoneWallObject? matchedZone = null;
+            if (explicitFloorLayer.HasValue)
             {
-                if (DoesHouseholdOwnZoneStructurally(lotData, zone.InstanceID, householdGuid))
+                // NodeObject.Position uses lot-relative Y (which differs from world Y on proxy/elevated lots),
+                // so match 2D XZ polygons on the explicit floor layer instead of world-Y raycasting.
+                int targetLayer = explicitFloorLayer.Value;
+                var zones = Plugin.ZoneRegistry.GetLotWallZones(lotGuid);
+                float bestArea = float.MaxValue;
+                for (int i = 0; i < zones.Count; i++)
+                {
+                    var zObj = zones[i];
+                    if (zObj == null || zObj.Layer != targetLayer)
+                        continue;
+
+                    if (!ZoneRegistryService.IsPointInsideZoneXZ(zObj, worldPos.x, worldPos.z))
+                        continue;
+
+                    float area = zObj.SurfaceArea > 0f ? zObj.SurfaceArea : float.MaxValue;
+                    if (area < bestArea)
+                    {
+                        bestArea = area;
+                        matchedZone = zObj;
+                    }
+                }
+            }
+            else if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(worldPos, out ulong foundLot, out var zone, lotGuid) &&
+                     foundLot == lotGuid)
+            {
+                matchedZone = zone;
+            }
+
+            if (matchedZone != null)
+            {
+                if (DoesHouseholdOwnZoneStructurally(lotData, matchedZone.InstanceID, householdGuid))
                     return true;
 
-                if (IsHouseholdTenantOfZone(lotData, zone.InstanceID, householdGuid))
+                if (IsHouseholdTenantOfZone(lotData, matchedZone.InstanceID, householdGuid))
                 {
                     denialReason = Loc.T("build.tenant_no_new_walls");
                     return false;
@@ -664,6 +701,29 @@ namespace ParaEstate.Services
                         return zObj;
                 }
                 return null;
+            }
+
+            // Ensure both ends of the new wall stay inside structurally owned rooms (prevents
+            // starting a wall inside your apartment and dragging it across a boundary wall into
+            // a neighbor's unit or common area).
+            if (segment.NodeA != null && segment.NodeB != null)
+            {
+                Vector3 pA = segment.NodeA.Position;
+                Vector3 pB = segment.NodeB.Position;
+                for (int s = 0; s < 2; s++)
+                {
+                    float t = s == 0 ? 0.15f : 0.85f;
+                    float sx = Mathf.Lerp(pA.x, pB.x, t);
+                    float sz = Mathf.Lerp(pA.z, pB.z, t);
+                    var endZone = FindZoneOnFloor(sx, sz);
+                    if (endZone == null || !DoesHouseholdOwnZoneStructurally(lotData, endZone.InstanceID, householdGuid))
+                    {
+                        denialReason = Loc.T(endZone != null && IsHouseholdTenantOfZone(lotData, endZone.InstanceID, householdGuid)
+                            ? "build.tenant_no_new_walls"
+                            : "build.new_walls_owned_only");
+                        return false;
+                    }
+                }
             }
 
             if (perp != Vector3.zero)

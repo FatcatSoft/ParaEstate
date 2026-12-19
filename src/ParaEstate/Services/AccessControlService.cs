@@ -1154,6 +1154,47 @@ namespace ParaEstate.Services
         /// on the specified multi-property lot (preferring their PrimaryHome unit if on this lot).
         /// Never returns a Commercial venue or a unit rented out to another household.
         /// </summary>
+        public bool TryGetGuestInvitedUnitPointOnLot(
+            AssetCharacter? character,
+            ulong lotGuid,
+            out Vector3 worldPos)
+        {
+            worldPos = Vector3.zero;
+            if (character == null || lotGuid == 0 || _explicitGuests.Count == 0)
+                return false;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || !lots.TryGetValue(canonical, out var lotData) || lotData == null || !lotData.IsMultiPropertyEnabled)
+                return false;
+
+            GuestPassState? bestPass = null;
+            PropertyUnit? bestUnit = null;
+            foreach (var kvp in _explicitGuests)
+            {
+                var pass = kvp.Value;
+                if (pass == null || pass.LotGuid != canonical || pass.CharacterGuid != character.GUID)
+                    continue;
+
+                var unit = lotData.Units.Find(u => u.UnitId == pass.UnitId);
+                if (unit == null)
+                    continue;
+
+                bool preferThis =
+                    bestPass == null ||
+                    (bestUnit != null && bestUnit.Category != UnitCategory.Residential && unit.Category == UnitCategory.Residential) ||
+                    (bestUnit != null && bestUnit.Category == unit.Category && pass.GrantedAtGameMinutes > bestPass.GrantedAtGameMinutes);
+
+                if (preferThis)
+                {
+                    bestPass = pass;
+                    bestUnit = unit;
+                }
+            }
+
+            return bestUnit != null && TryGetUnitInteriorPoint(canonical, bestUnit, out worldPos);
+        }
+
         public bool TryGetCharacterResidentialHomePointOnLot(
             AssetCharacter? character,
             ulong lotGuid,

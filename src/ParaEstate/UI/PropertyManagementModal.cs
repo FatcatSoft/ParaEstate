@@ -196,7 +196,7 @@ namespace ParaEstate.UI
                 bool isInBuildOrParamaker =
                     !mailboxVisible ||
                     (LotManager.Instance != null && LotManager.Instance.SpecialLotIsCharacterCreator) ||
-                    (player != null && (player.State == GameStates.BuildMode || player.State == GameStates.Bulldozer));
+                    (player != null && NativeUIStyles.IsInAnyBuildState(player.State));
 
                 ulong currentHh = HouseholdManager.Instance?.CurrentHouseholdGUID ?? 0;
                 bool hasAnyOwnedMultiLot = !isInBuildOrParamaker &&

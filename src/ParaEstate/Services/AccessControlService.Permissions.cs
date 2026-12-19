@@ -200,7 +200,18 @@ namespace ParaEstate.Services
             {
                 bool canA = !doorSides.ZoneOnSideA.HasValue || CanCharacterAccessZone(lotGuid, doorSides.ZoneOnSideA.Value, character);
                 bool canB = !doorSides.ZoneOnSideB.HasValue || CanCharacterAccessZone(lotGuid, doorSides.ZoneOnSideB.Value, character);
-                return canA || canB;
+                if (canA || canB)
+                    return true;
+
+                // Allow a character already standing inside a restricted zone to use its exit door
+                // (or doors leading into a ResidentsOnly hallway/stairwell on the same lot) to leave.
+                if (character.Data != null &&
+                    IsCharacterExitingRestrictedZoneVia(character, character.Data.Position, item.transform.position))
+                {
+                    return true;
+                }
+
+                return false;
             }
 
             return CanCharacterAccessZone(lotGuid, zoneId, character);
@@ -241,6 +252,54 @@ namespace ParaEstate.Services
                 return true;
 
             return CanCharacterAccessZone(lotGuid, zone.InstanceID, character);
+        }
+
+        /// <summary>
+        /// Returns true when a character currently standing inside a restricted zone on a multi-property lot
+        /// is allowed to move through the target position in order to exit (within the same unit, through a
+        /// ResidentsOnly common area such as a stairwell/hallway on that same lot, or to any accessible area).
+        /// Always returns false if the character is not currently inside a restricted zone, or if the target
+        /// belongs to a different private unit or a StaffOnly room.
+        /// </summary>
+        public bool IsCharacterExitingRestrictedZoneVia(AssetCharacter character, Vector3 fromPosition, Vector3 targetPosition)
+        {
+            if (character == null || fromPosition == Vector3.zero)
+                return false;
+
+            if (!Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(fromPosition, out ulong startLot, out var startZone) ||
+                startLot == 0 || startZone == null ||
+                CanCharacterAccessZone(startLot, startZone.InstanceID, character))
+            {
+                return false;
+            }
+
+            if (!Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(targetPosition, out ulong targetLot, out var targetZone, startLot) ||
+                targetLot != startLot || targetZone == null)
+            {
+                return true;
+            }
+
+            if (CanCharacterAccessZone(targetLot, targetZone.InstanceID, character))
+                return true;
+
+            if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(startLot, out var lotData) ||
+                !lotData.IsMultiPropertyEnabled)
+            {
+                return false;
+            }
+
+            var startUnit = lotData.FindUnitByZoneId(startZone.InstanceID);
+            var targetUnit = lotData.FindUnitByZoneId(targetZone.InstanceID);
+            if (targetUnit == null)
+                return true;
+
+            if (startUnit != null && targetUnit.UnitId == startUnit.UnitId)
+                return true;
+
+            if (targetUnit.Category == UnitCategory.Common && targetUnit.CommonAccess == CommonAccessScope.ResidentsOnly)
+                return true;
+
+            return false;
         }
 
         /// <summary>
@@ -306,8 +365,11 @@ namespace ParaEstate.Services
                 startRestrictedZoneId = sZone.InstanceID;
 
                 Vector3 destination = corners[corners.Length - 1];
-                if (CanCharacterAccessPosition(character, destination))
+                if (CanCharacterAccessPosition(character, destination) ||
+                    IsCharacterExitingRestrictedZoneVia(character, corners[0], destination))
+                {
                     return false;
+                }
             }
 
             string? capturedDetail = null;
@@ -322,6 +384,9 @@ namespace ParaEstate.Services
                 }
 
                 if (foundLot == startRestrictedLot && zone.InstanceID == startRestrictedZoneId)
+                    return false;
+
+                if (startRestrictedLot != 0 && IsCharacterExitingRestrictedZoneVia(character, corners[0], point))
                     return false;
 
                 if (!CanCharacterAccessZone(foundLot, zone.InstanceID, character))

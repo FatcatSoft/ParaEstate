@@ -597,19 +597,43 @@ namespace ParaEstate.UI
             var box = NativeUIStyles.CreateBox(parent, "CandidatesBox", NativeUIStyles.RowBgColor, 0f);
             var vl = box.AddComponent<VerticalLayoutGroup>();
             vl.padding = new RectOffset(10, 10, 8, 8);
-            vl.spacing = 6f;
+            vl.spacing = 7f;
             vl.childControlWidth = true;
             vl.childControlHeight = true;
 
-            NativeUIStyles.CreateText(box.transform, "CandTitle", Loc.T("mgmt.candidates_title"), 12.5f, FontStyles.Bold, Color.white);
+            var headerRow = new GameObject("CandHeaderRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            headerRow.transform.SetParent(box.transform, false);
+            var hhl = headerRow.GetComponent<HorizontalLayoutGroup>();
+            hhl.spacing = 8f;
+            hhl.childAlignment = TextAnchor.MiddleLeft;
+            hhl.childControlWidth = true;
+            hhl.childControlHeight = true;
+            hhl.childForceExpandWidth = false;
 
-            var candidates = Plugin.Leases.GetCandidateTenantHouseholds(_lotGuid, unit);
+            var titleTxt = NativeUIStyles.CreateText(headerRow.transform, "CandTitle", Loc.T("mgmt.candidates_title"), 12.5f, FontStyles.Bold, Color.white);
+            titleTxt.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            NativeUIStyles.CreateButton(
+                headerRow.transform,
+                "BtnFilterUnhoused",
+                Loc.T(_onlyUnhousedCandidates ? "mgmt.filter_unhoused_on" : "mgmt.filter_unhoused_off"),
+                _onlyUnhousedCandidates ? NativeUIStyles.BuyTealColor : NativeUIStyles.NeutralButtonColor,
+                24f,
+                () =>
+                {
+                    _onlyUnhousedCandidates = !_onlyUnhousedCandidates;
+                    RebuildModalUI();
+                },
+                width: 158f,
+                fontSize: 10.5f);
+
+            var candidates = Plugin.Leases.GetCandidateTenantHouseholds(_lotGuid, unit, _onlyUnhousedCandidates);
             if (candidates.Count == 0)
             {
                 NativeUIStyles.CreateText(
                     box.transform,
                     "NoCandidatesMsg",
-                    Loc.T("mgmt.no_candidates_hint"),
+                    Loc.T(_onlyUnhousedCandidates ? "mgmt.no_unhoused_candidates_hint" : "mgmt.no_candidates_hint"),
                     11.5f,
                     FontStyles.Italic,
                     NativeUIStyles.MutedTextColor);
@@ -628,37 +652,97 @@ namespace ParaEstate.UI
                 hl.childControlHeight = true;
                 hl.childForceExpandWidth = false;
 
-                BuildHouseholdPortraitsRow(row.transform, candidate.GUID, avatarSize: 32f, maxPortraits: 4);
+                BuildHouseholdPortraitsRow(row.transform, candidate.GUID, avatarSize: 34f, maxPortraits: 4);
 
                 string hhName = candidate.Data?.GetHouseholdName() ?? Loc.T("ownership.household_fallback", candidate.GUID);
-                int memberCount = Mathf.Max(1, candidate.Data?.Characters?.Count ?? 1);
-                bool isUnhoused = (candidate.Data?.OwnedLots?.Count ?? 0) == 0;
-                string originTag = Loc.T(isUnhoused ? "mgmt.candidate_homeless" : "mgmt.candidate_other_lot");
+                LeaseService.HasValidPlayableMembers(candidate, out int memberCount);
+                if (memberCount <= 0)
+                    memberCount = Mathf.Max(1, candidate.Data?.Characters?.Count ?? 1);
 
-                var txt = NativeUIStyles.CreateText(
-                    row.transform,
-                    "CandInfo",
-                    $"{Loc.T("mgmt.candidate_row", hhName, memberCount)}  •  {originTag}",
-                    12f,
-                    FontStyles.Normal,
+                bool hasHomeInTown = Plugin.Leases.TryGetHouseholdExistingTownHome(candidate, out string homeLabel, out _);
+
+                var infoCol = new GameObject("CandInfoCol", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement));
+                infoCol.transform.SetParent(row.transform, false);
+                infoCol.GetComponent<LayoutElement>().flexibleWidth = 1f;
+                var ivl = infoCol.GetComponent<VerticalLayoutGroup>();
+                ivl.spacing = 2f;
+                ivl.childControlWidth = true;
+                ivl.childControlHeight = true;
+                ivl.childForceExpandWidth = true;
+                ivl.childForceExpandHeight = false;
+
+                NativeUIStyles.CreateText(
+                    infoCol.transform,
+                    "CandName",
+                    Loc.T("mgmt.candidate_row", hhName, memberCount),
+                    12.5f,
+                    FontStyles.Bold,
                     Color.white,
-                    wordWrap: false);
-                txt.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+                    wordWrap: true);
+
+                string housingLine;
+                Color housingColor;
+                if (!hasHomeInTown)
+                {
+                    housingLine = Loc.T("mgmt.candidate_homeless");
+                    housingColor = NativeUIStyles.PositiveGreenColor;
+                }
+                else if (!string.IsNullOrWhiteSpace(homeLabel))
+                {
+                    housingLine = Loc.T("mgmt.candidate_owns_home_addr", homeLabel);
+                    housingColor = NativeUIStyles.GoldAccentColor;
+                }
+                else
+                {
+                    housingLine = Loc.T("mgmt.candidate_other_lot");
+                    housingColor = NativeUIStyles.GoldAccentColor;
+                }
+
+                NativeUIStyles.CreateText(
+                    infoCol.transform,
+                    "CandHousingStatus",
+                    housingLine,
+                    11f,
+                    FontStyles.Normal,
+                    housingColor,
+                    wordWrap: true);
+
+                ulong candidateGuid = candidate.GUID;
+                void AcceptNow()
+                {
+                    if (Plugin.Leases.TryAcceptTenantCandidate(_lotGuid, unit, candidateGuid, out _statusBanner))
+                    {
+                        UnitEditorWindow.Instance?.ShowNotificationToast(_statusBanner);
+                    }
+                    RebuildModalUI();
+                    RefreshLotInfoIfOpen();
+                }
 
                 NativeUIStyles.CreateButton(
                     row.transform,
                     "BtnAcceptCandidate",
                     Loc.T("mgmt.btn_accept_tenant", $"{rent:N0}"),
-                    NativeUIStyles.BuyTealColor,
-                    28f,
+                    hasHomeInTown ? NativeUIStyles.RentAmberColor : NativeUIStyles.BuyTealColor,
+                    30f,
                     () =>
                     {
-                        if (Plugin.Leases.TryAcceptTenantCandidate(_lotGuid, unit, candidate.GUID, out _statusBanner))
+                        if (hasHomeInTown)
                         {
-                            UnitEditorWindow.Instance?.ShowNotificationToast(_statusBanner);
+                            string body = !string.IsNullOrWhiteSpace(homeLabel)
+                                ? Loc.T("mgmt.confirm_accept_homeowner_addr_body", hhName, homeLabel, unit.DisplayName)
+                                : Loc.T("mgmt.confirm_accept_homeowner_body", hhName, unit.DisplayName);
+
+                            NativeUIStyles.ShowConfirmation(
+                                Loc.T("mgmt.confirm_accept_homeowner_title"),
+                                body,
+                                Loc.T("mgmt.btn_confirm_accept_homeowner"),
+                                NativeUIStyles.RentAmberColor,
+                                AcceptNow);
                         }
-                        RebuildModalUI();
-                        RefreshLotInfoIfOpen();
+                        else
+                        {
+                            AcceptNow();
+                        }
                     },
                     width: 155f,
                     fontSize: 11.5f);

@@ -61,14 +61,18 @@ namespace ParaEstate.Services
 
         private sealed class RoomPolygonSnapshot
         {
-            public string UnitId { get; }
+            public string? UnitId { get; }
             public int FloorLayer { get; }
+            public float SurfaceArea { get; }
+            public bool IsStaffOnly { get; }
             public List<Vector2> PolygonXZ { get; }
 
-            public RoomPolygonSnapshot(string unitId, int floorLayer, List<Vector2> polygonXZ)
+            public RoomPolygonSnapshot(string? unitId, int floorLayer, float surfaceArea, bool isStaffOnly, List<Vector2> polygonXZ)
             {
                 UnitId = unitId;
                 FloorLayer = floorLayer;
+                SurfaceArea = surfaceArea;
+                IsStaffOnly = isStaffOnly;
                 PolygonXZ = polygonXZ;
             }
         }
@@ -215,21 +219,16 @@ namespace ParaEstate.Services
             for (int i = 0; i < liveZones.Count; i++)
             {
                 var zone = liveZones[i];
-                var unit = lotData.FindUnitByZoneId(zone.InstanceID);
-                if (unit == null || zone.Segments == null || zone.Segments.Count < 3)
+                if (zone == null || zone.Segments == null || zone.Segments.Count < 3)
                     continue;
 
-                var poly = new List<Vector2>(zone.Segments.Count);
-                for (int s = 0; s < zone.Segments.Count; s++)
-                {
-                    var node = zone.Segments[s]?.FirstNode;
-                    if (node != null)
-                        poly.Add(new Vector2(node.Position.x, node.Position.z));
-                }
+                var unit = lotData.FindUnitByZoneId(zone.InstanceID);
+                bool isStaffOnly = unit != null && unit.IsZoneStaffOnly(zone.InstanceID);
 
+                var poly = ExtractCleanPolygonXZ(zone);
                 if (poly.Count >= 3)
                 {
-                    snapshots.Add(new RoomPolygonSnapshot(unit.UnitId, zone.Layer, poly));
+                    snapshots.Add(new RoomPolygonSnapshot(unit?.UnitId, zone.Layer, zone.SurfaceArea, isStaffOnly, poly));
                 }
             }
 
@@ -629,6 +628,7 @@ namespace ParaEstate.Services
         /// </summary>
         public void RefreshLot(ulong lotGuid)
         {
+            lotGuid = ResolveCanonicalLotGuid(lotGuid);
             if (lotGuid == 0)
                 return;
 

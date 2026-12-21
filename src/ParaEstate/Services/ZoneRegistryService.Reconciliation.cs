@@ -233,15 +233,22 @@ namespace ParaEstate.Services
             if (liveZones.Count == 0 || lotData.Units.Count == 0)
                 return;
 
-            var liveZoneIds = new HashSet<int>(liveZones.Select(z => z.InstanceID));
+            var liveZonesById = new Dictionary<int, ZoneWallObject>(liveZones.Count);
+            for (int i = 0; i < liveZones.Count; i++)
+            {
+                var z = liveZones[i];
+                if (z != null)
+                    liveZonesById[z.InstanceID] = z;
+            }
+
             var assignedIds = new HashSet<int>();
             bool changed = false;
 
-            // Remove stale IDs that no longer exist after wall edits.
+            // 1. Remove stale IDs that no longer exist after wall edits or save reload.
             foreach (var unit in lotData.Units)
             {
-                int removed = unit.ZoneInstanceIds.RemoveAll(id => !liveZoneIds.Contains(id));
-                unit.StaffOnlyZoneIds.RemoveAll(id => !liveZoneIds.Contains(id) || !unit.ZoneInstanceIds.Contains(id));
+                int removed = unit.ZoneInstanceIds.RemoveAll(id => !liveZonesById.ContainsKey(id));
+                unit.StaffOnlyZoneIds.RemoveAll(id => !liveZonesById.ContainsKey(id) || !unit.ZoneInstanceIds.Contains(id));
                 if (removed > 0)
                     changed = true;
 
@@ -252,76 +259,121 @@ namespace ParaEstate.Services
             _preUpdateRoomSnapshots.TryGetValue(lotGuid, out var snapshots);
             _preUpdateRoomSnapshots.Remove(lotGuid);
 
-            // Re-match any newly created unassigned zones:
-            // 1) Exact 2D polygon containment inside a pre-update room snapshot on the same floor
-            //    (handles carving out a small room in any corner of a large open-plan apartment).
-            // 2) Existing FallbackAnchor lying inside the new zone (handles room merges / reloads).
-            // 3) Nearest FallbackAnchor within 3m as final fallback.
-            foreach (var zone in liveZones)
+            // 2. Pass 1 (Wall edits): Re-match unassigned live zones against pre-update room snapshots
+            //    (which cover BOTH assigned units AND intentionally unassigned rooms with UnitId == null).
+            var explicitlyUnassignedIds = new HashSet<int>();
+            if (snapshots != null && snapshots.Count > 0)
             {
-                if (assignedIds.Contains(zone.InstanceID))
-                    continue;
-
-                PropertyUnit? bestUnit = null;
-                bool matchedStaffOnly = false;
-
-                if (snapshots != null && snapshots.Count > 0)
+                foreach (var zone in liveZones)
                 {
-                    bestUnit = MatchZoneAgainstSnapshots(lotData, zone, snapshots);
-                }
+                    if (assignedIds.Contains(zone.InstanceID))
+                        continue;
 
-                if (bestUnit == null)
-                {
-                    foreach (var unit in lotData.Units)
+                    var match = MatchZoneAgainstSnapshots(lotData, zone, snapshots);
+                    if (!match.Matched)
+                        continue;
+
+                    if (match.Unit == null)
                     {
-                        foreach (var anchor in unit.FallbackAnchors)
+                        // Room was intentionally unassigned before the wall update (e.g. a hallway).
+                        explicitlyUnassignedIds.Add(zone.InstanceID);
+                        continue;
+                    }
+
+                    AssignReconciledZone(match.Unit, zone, match.IsStaffOnly, assignedIds);
+                    changed = true;
+                }
+            }
+
+            // 3. Collect ONLY genuinely orphaned FallbackAnchors (anchors not already satisfied by a
+            //    surviving or Pass-1-matched live zone of the same unit).
+            //    When no rooms were lost (e.g. after UnassignZone), zero anchors are orphaned, so
+            //    intentionally unassigned rooms (like hallways) can NEVER be auto-reassigned!
+            var orphanedAnchors = CollectOrphanedAnchors(lotData, liveZonesById);
+
+            if (orphanedAnchors.Count > 0)
+            {
+                // 3a. Exact 2D polygon containment (1-to-1 per orphaned anchor, smallest-area tie-break
+                //     for nested island rooms). Handles save reloads, impostor-to-real loads, and blueprints.
+                var stillUnmatched = new List<(PropertyUnit Unit, ZoneAnchor Anchor)>();
+
+                for (int i = 0; i < orphanedAnchors.Count; i++)
+                {
+                    var entry = orphanedAnchors[i];
+                    var anchor = entry.Anchor;
+
+                    ZoneWallObject? bestZone = null;
+                    float bestArea = float.MaxValue;
+
+                    for (int zIdx = 0; zIdx < liveZones.Count; zIdx++)
+                    {
+                        var zone = liveZones[zIdx];
+                        if (zone.Layer != anchor.FloorLayer ||
+                            assignedIds.Contains(zone.InstanceID) ||
+                            explicitlyUnassignedIds.Contains(zone.InstanceID))
                         {
-                            if (anchor.FloorLayer == zone.Layer && IsPointInsideZoneXZ(zone, anchor.X, anchor.Z))
-                            {
-                                bestUnit = unit;
-                                matchedStaffOnly = anchor.IsStaffOnly;
-                                break;
-                            }
+                            continue;
                         }
 
-                        if (bestUnit != null)
-                            break;
+                        if (IsPointInsideZoneXZ(zone, anchor.X, anchor.Z) && zone.SurfaceArea < bestArea)
+                        {
+                            bestArea = zone.SurfaceArea;
+                            bestZone = zone;
+                        }
+                    }
+
+                    if (bestZone != null)
+                    {
+                        AssignReconciledZone(entry.Unit, bestZone, anchor.IsStaffOnly, assignedIds);
+                        changed = true;
+                    }
+                    else
+                    {
+                        stillUnmatched.Add(entry);
                     }
                 }
 
-                if (bestUnit == null)
+                // 3b. Gentle boundary-distance fallback for legacy saves whose concave-room AveragePosition
+                //     anchor fell slightly outside its polygon, or minor blueprint coordinate drift.
+                //     Runs ONLY on load/reload (never during live wall deletions where rooms may have been demolished)
+                //     and consumes each orphaned anchor 1-to-1 within 1.5m of the room polygon boundary.
+                if (stillUnmatched.Count > 0 && (snapshots == null || snapshots.Count == 0))
                 {
-                    float bestDistSq = 9.0f; // Max 3 meters from an existing anchor.
-                    foreach (var unit in lotData.Units)
-                    {
-                        foreach (var anchor in unit.FallbackAnchors)
-                        {
-                            if (anchor.FloorLayer != zone.Layer)
-                                continue;
+                    const float maxBoundaryDistSq = 1.5f * 1.5f;
 
-                            float dx = zone.AveragePosition.x - anchor.X;
-                            float dz = zone.AveragePosition.z - anchor.Z;
-                            float distSq = dx * dx + dz * dz;
+                    for (int i = 0; i < stillUnmatched.Count; i++)
+                    {
+                        var entry = stillUnmatched[i];
+                        var anchor = entry.Anchor;
+                        Vector2 anchorPt = new(anchor.X, anchor.Z);
+
+                        ZoneWallObject? bestZone = null;
+                        float bestDistSq = maxBoundaryDistSq;
+
+                        for (int zIdx = 0; zIdx < liveZones.Count; zIdx++)
+                        {
+                            var zone = liveZones[zIdx];
+                            if (zone.Layer != anchor.FloorLayer ||
+                                assignedIds.Contains(zone.InstanceID) ||
+                                explicitlyUnassignedIds.Contains(zone.InstanceID))
+                            {
+                                continue;
+                            }
+
+                            float distSq = DistanceSqPointToZonePolygonXZ(zone, anchorPt);
                             if (distSq < bestDistSq)
                             {
                                 bestDistSq = distSq;
-                                bestUnit = unit;
-                                matchedStaffOnly = anchor.IsStaffOnly;
+                                bestZone = zone;
                             }
                         }
-                    }
-                }
 
-                if (bestUnit != null)
-                {
-                    bestUnit.ZoneInstanceIds.Add(zone.InstanceID);
-                    if (matchedStaffOnly && bestUnit.Category == UnitCategory.Commercial &&
-                        !bestUnit.StaffOnlyZoneIds.Contains(zone.InstanceID))
-                    {
-                        bestUnit.StaffOnlyZoneIds.Add(zone.InstanceID);
+                        if (bestZone != null)
+                        {
+                            AssignReconciledZone(entry.Unit, bestZone, anchor.IsStaffOnly, assignedIds);
+                            changed = true;
+                        }
                     }
-                    assignedIds.Add(zone.InstanceID);
-                    changed = true;
                 }
             }
 
@@ -332,70 +384,162 @@ namespace ParaEstate.Services
             }
         }
 
-        private static PropertyUnit? MatchZoneAgainstSnapshots(
+        private static void AssignReconciledZone(
+            PropertyUnit unit,
+            ZoneWallObject zone,
+            bool isStaffOnly,
+            HashSet<int> assignedIds)
+        {
+            if (!unit.ZoneInstanceIds.Contains(zone.InstanceID))
+                unit.ZoneInstanceIds.Add(zone.InstanceID);
+
+            if (isStaffOnly && unit.Category == UnitCategory.Commercial &&
+                !unit.StaffOnlyZoneIds.Contains(zone.InstanceID))
+            {
+                unit.StaffOnlyZoneIds.Add(zone.InstanceID);
+            }
+
+            assignedIds.Add(zone.InstanceID);
+        }
+
+        /// <summary>
+        /// Returns only FallbackAnchors that are NOT already satisfied by any live zone currently
+        /// assigned to the same unit. Handles merged rooms (multiple anchors inside one merged zone)
+        /// and legacy concave-room AveragePosition anchors cleanly.
+        /// </summary>
+        private static List<(PropertyUnit Unit, ZoneAnchor Anchor)> CollectOrphanedAnchors(
+            LotMultiPropertyData lotData,
+            Dictionary<int, ZoneWallObject> liveZonesById)
+        {
+            var orphaned = new List<(PropertyUnit Unit, ZoneAnchor Anchor)>();
+
+            for (int u = 0; u < lotData.Units.Count; u++)
+            {
+                var unit = lotData.Units[u];
+                if (unit.FallbackAnchors == null || unit.FallbackAnchors.Count == 0)
+                    continue;
+
+                var unitLiveZones = new List<ZoneWallObject>(unit.ZoneInstanceIds.Count);
+                for (int i = 0; i < unit.ZoneInstanceIds.Count; i++)
+                {
+                    if (liveZonesById.TryGetValue(unit.ZoneInstanceIds[i], out var z) && z != null)
+                        unitLiveZones.Add(z);
+                }
+
+                for (int a = 0; a < unit.FallbackAnchors.Count; a++)
+                {
+                    var anchor = unit.FallbackAnchors[a];
+                    bool satisfied = false;
+
+                    for (int zIdx = 0; zIdx < unitLiveZones.Count; zIdx++)
+                    {
+                        var z = unitLiveZones[zIdx];
+                        if (z.Layer != anchor.FloorLayer)
+                            continue;
+
+                        if (IsPointInsideZoneXZ(z, anchor.X, anchor.Z))
+                        {
+                            satisfied = true;
+                            break;
+                        }
+
+                        // Legacy save compatibility: anchor stored as concave room's AveragePosition.
+                        float dx = z.AveragePosition.x - anchor.X;
+                        float dz = z.AveragePosition.z - anchor.Z;
+                        if (dx * dx + dz * dz <= 0.04f)
+                        {
+                            satisfied = true;
+                            break;
+                        }
+                    }
+
+                    if (!satisfied)
+                        orphaned.Add((unit, anchor));
+                }
+            }
+
+            return orphaned;
+        }
+
+        private static (bool Matched, PropertyUnit? Unit, bool IsStaffOnly) MatchZoneAgainstSnapshots(
             LotMultiPropertyData lotData,
             ZoneWallObject zone,
             List<RoomPolygonSnapshot> snapshots)
         {
-            // Collect interior sample points for the new zone (centroid + slightly inset points from vertices
-            // so even concave / L-shaped rooms match reliably).
-            var samples = new List<Vector2>(8);
-            var avg = new Vector2(zone.AveragePosition.x, zone.AveragePosition.z);
-            if (IsPointInsideZoneXZ(zone, avg.x, avg.y))
-            {
-                samples.Add(avg);
-            }
+            // Sample strictly interior points across all triangulated sections of the room
+            // (so concave / L-shaped / U-shaped hallways never fall outside their own polygon).
+            var samples = SampleZoneInteriorPointsXZ(zone, maxSamples: 8);
 
-            if (zone.Segments != null && zone.Segments.Count >= 3)
+            int unassignedHits = 0;
+            Dictionary<string, (int Hits, int StaffHits)>? unitVotes = null;
+
+            for (int s = 0; s < samples.Count; s++)
             {
-                int step = Math.Max(1, zone.Segments.Count / 6);
-                for (int i = 0; i < zone.Segments.Count; i += step)
+                Vector2 pt = samples[s];
+                RoomPolygonSnapshot? smallestContaining = null;
+
+                // Resolve nested island rooms by picking the smallest-area containing snapshot.
+                for (int i = 0; i < snapshots.Count; i++)
                 {
-                    var nA = zone.Segments[i]?.FirstNode;
-                    var nB = zone.Segments[(i + 1) % zone.Segments.Count]?.FirstNode;
-                    if (nA == null || nB == null)
+                    var snap = snapshots[i];
+                    if (snap.FloorLayer != zone.Layer)
                         continue;
 
-                    var mid = new Vector2((nA.Position.x + nB.Position.x) * 0.5f, (nA.Position.z + nB.Position.z) * 0.5f);
-                    var dir = avg - mid;
-                    if (dir.sqrMagnitude > 1e-4f)
+                    if (!IsPointInsidePolygonXZ(snap.PolygonXZ, pt.x, pt.y))
+                        continue;
+
+                    if (smallestContaining == null || snap.SurfaceArea < smallestContaining.SurfaceArea)
+                        smallestContaining = snap;
+                }
+
+                if (smallestContaining == null)
+                    continue;
+
+                if (string.IsNullOrEmpty(smallestContaining.UnitId))
+                {
+                    unassignedHits++;
+                }
+                else
+                {
+                    unitVotes ??= new Dictionary<string, (int Hits, int StaffHits)>(4);
+                    string uid = smallestContaining.UnitId!;
+                    unitVotes.TryGetValue(uid, out var cur);
+                    cur.Hits++;
+                    if (smallestContaining.IsStaffOnly)
+                        cur.StaffHits++;
+                    unitVotes[uid] = cur;
+                }
+            }
+
+            string? bestUnitId = null;
+            int bestUnitHits = 0;
+            int bestStaffHits = 0;
+
+            if (unitVotes != null)
+            {
+                foreach (var kvp in unitVotes)
+                {
+                    if (kvp.Value.Hits > bestUnitHits)
                     {
-                        var inset = mid + dir.normalized * 0.25f;
-                        if (IsPointInsideZoneXZ(zone, inset.x, inset.y))
-                            samples.Add(inset);
+                        bestUnitHits = kvp.Value.Hits;
+                        bestStaffHits = kvp.Value.StaffHits;
+                        bestUnitId = kvp.Key;
                     }
                 }
             }
 
-            if (samples.Count == 0)
-                samples.Add(avg);
+            if (bestUnitHits == 0 && unassignedHits == 0)
+                return (false, null, false);
 
-            string? bestUnitId = null;
-            int bestHits = 0;
+            if (unassignedHits >= bestUnitHits)
+                return (true, null, false);
 
-            for (int i = 0; i < snapshots.Count; i++)
-            {
-                var snap = snapshots[i];
-                if (snap.FloorLayer != zone.Layer)
-                    continue;
-
-                int hits = 0;
-                for (int s = 0; s < samples.Count; s++)
-                {
-                    if (IsPointInsidePolygonXZ(snap.PolygonXZ, samples[s].x, samples[s].y))
-                        hits++;
-                }
-
-                if (hits > bestHits)
-                {
-                    bestHits = hits;
-                    bestUnitId = snap.UnitId;
-                }
-            }
-
-            return bestUnitId != null
+            var matchedUnit = bestUnitId != null
                 ? lotData.Units.FirstOrDefault(u => u.UnitId == bestUnitId)
                 : null;
+            return matchedUnit != null
+                ? (true, matchedUnit, bestStaffHits * 2 >= bestUnitHits)
+                : (false, null, false);
         }
 
         private static bool IsPointInsidePolygonXZ(List<Vector2> poly, float x, float z)
@@ -436,12 +580,13 @@ namespace ParaEstate.Services
                     if (!zonesById.TryGetValue(id, out var zone))
                         continue;
 
+                    Vector2 interiorXZ = GetZoneInteriorPointXZ(zone);
                     unit.FallbackAnchors.Add(new ZoneAnchor
                     {
                         FloorLayer = zone.Layer,
-                        X = zone.AveragePosition.x,
+                        X = interiorXZ.x,
                         Y = zone.AveragePosition.y,
-                        Z = zone.AveragePosition.z,
+                        Z = interiorXZ.y,
                         IsStaffOnly = unit.StaffOnlyZoneIds.Contains(id)
                     });
                 }

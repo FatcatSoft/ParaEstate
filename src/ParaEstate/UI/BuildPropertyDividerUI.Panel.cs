@@ -237,61 +237,6 @@ namespace ParaEstate.UI
                 onEndEdit: val => _draftNewUnitName = val);
             nameInput.onValueChanged.AddListener(val => _draftNewUnitName = val);
 
-            string catLabel = _draftCategory switch
-            {
-                UnitCategory.Common => Loc.T("category.common"),
-                UnitCategory.Commercial => Loc.T("category.commercial"),
-                _ => Loc.T("category.residential")
-            };
-
-            NativeUIStyles.CreateButton(
-                row.transform,
-                "BtnCycleCat",
-                catLabel,
-                NativeUIStyles.NeutralButtonColor,
-                28f,
-                () =>
-                {
-                    if (fullOwner)
-                    {
-                        _draftCategory = (UnitCategory)(((int)_draftCategory + 1) % 3);
-                    }
-                    else
-                    {
-                        _draftCategory = _draftCategory == UnitCategory.Residential
-                            ? UnitCategory.Commercial
-                            : UnitCategory.Residential;
-                    }
-
-                    if (NativeUIStyles.IsAutoDefaultUnitName(_draftNewUnitName))
-                    {
-                        _draftNewUnitName = NativeUIStyles.GetDefaultUnitName(lotData, _draftCategory);
-                    }
-                    RebuildPanelUI();
-                },
-                width: 92f,
-                fontSize: 11f);
-
-            if (_draftCategory == UnitCategory.Common && fullOwner)
-            {
-                string scopeLabel = Loc.T(_draftCommonAccess == CommonAccessScope.Public ? "category.public" : "category.residents");
-                NativeUIStyles.CreateButton(
-                    row.transform,
-                    "BtnCycleScope",
-                    scopeLabel,
-                    NativeUIStyles.NeutralButtonColor,
-                    28f,
-                    () =>
-                    {
-                        _draftCommonAccess = _draftCommonAccess == CommonAccessScope.Public
-                            ? CommonAccessScope.ResidentsOnly
-                            : CommonAccessScope.Public;
-                        RebuildPanelUI();
-                    },
-                    width: 78f,
-                    fontSize: 11f);
-            }
-
             NativeUIStyles.CreateButton(
                 row.transform,
                 "BtnCreateUnit",
@@ -314,8 +259,97 @@ namespace ParaEstate.UI
                     }
                     RebuildPanelUI();
                 },
-                width: 68f,
+                width: 74f,
                 fontSize: 11.5f);
+
+            // Explicit category selector bar so players immediately see Residential, Commercial, and Common Areas.
+            var catRow = new GameObject("CategoryRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            catRow.transform.SetParent(box.transform, false);
+            var chl = catRow.GetComponent<HorizontalLayoutGroup>();
+            chl.spacing = 4f;
+            chl.childControlWidth = true;
+            chl.childControlHeight = true;
+            chl.childForceExpandWidth = true;
+
+            void SelectCategory(UnitCategory category)
+            {
+                if (_draftCategory == category)
+                    return;
+
+                _draftCategory = category;
+                if (NativeUIStyles.IsAutoDefaultUnitName(_draftNewUnitName))
+                {
+                    _draftNewUnitName = NativeUIStyles.GetDefaultUnitName(lotData, _draftCategory);
+                }
+                RebuildPanelUI();
+            }
+
+            NativeUIStyles.CreateButton(
+                catRow.transform,
+                "BtnCatResidential",
+                Loc.T("category.residential"),
+                _draftCategory == UnitCategory.Residential ? NativeUIStyles.PrimaryBlueColor : NativeUIStyles.NeutralButtonColor,
+                25f,
+                () => SelectCategory(UnitCategory.Residential),
+                fontSize: 10.5f);
+
+            NativeUIStyles.CreateButton(
+                catRow.transform,
+                "BtnCatCommercial",
+                Loc.T("category.commercial"),
+                _draftCategory == UnitCategory.Commercial ? NativeUIStyles.PrimaryBlueColor : NativeUIStyles.NeutralButtonColor,
+                25f,
+                () => SelectCategory(UnitCategory.Commercial),
+                fontSize: 10.5f);
+
+            if (fullOwner)
+            {
+                NativeUIStyles.CreateButton(
+                    catRow.transform,
+                    "BtnCatCommon",
+                    Loc.T("category.common"),
+                    _draftCategory == UnitCategory.Common ? NativeUIStyles.PrimaryBlueColor : NativeUIStyles.NeutralButtonColor,
+                    25f,
+                    () => SelectCategory(UnitCategory.Common),
+                    fontSize: 10.5f);
+            }
+
+            if (_draftCategory == UnitCategory.Common && fullOwner)
+            {
+                var scopeRow = new GameObject("ScopeRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+                scopeRow.transform.SetParent(box.transform, false);
+                var shl = scopeRow.GetComponent<HorizontalLayoutGroup>();
+                shl.spacing = 4f;
+                shl.childControlWidth = true;
+                shl.childControlHeight = true;
+                shl.childForceExpandWidth = true;
+
+                NativeUIStyles.CreateButton(
+                    scopeRow.transform,
+                    "BtnScopeResidents",
+                    Loc.T("category.residents"),
+                    _draftCommonAccess == CommonAccessScope.ResidentsOnly ? NativeUIStyles.BuyTealColor : NativeUIStyles.NeutralButtonColor,
+                    24f,
+                    () =>
+                    {
+                        _draftCommonAccess = CommonAccessScope.ResidentsOnly;
+                        RebuildPanelUI();
+                    },
+                    fontSize: 10.5f);
+
+                NativeUIStyles.CreateButton(
+                    scopeRow.transform,
+                    "BtnScopePublic",
+                    Loc.T("category.public"),
+                    _draftCommonAccess == CommonAccessScope.Public ? NativeUIStyles.BuyTealColor : NativeUIStyles.NeutralButtonColor,
+                    24f,
+                    () =>
+                    {
+                        _draftCommonAccess = CommonAccessScope.Public;
+                        RebuildPanelUI();
+                    },
+                    fontSize: 10.5f);
+            }
         }
 
         private void BuildUnitsScrollSection(LotMultiPropertyData lotData, ulong currentHh, bool fullOwner)

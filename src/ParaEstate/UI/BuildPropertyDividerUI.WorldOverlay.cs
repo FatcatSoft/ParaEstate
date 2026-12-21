@@ -527,8 +527,8 @@ namespace ParaEstate.UI
             var zones = Plugin.ZoneRegistry.GetLotWallZones(_activeLotGuid);
             int activeFloor = ZoneRegistryService.GetHighestVisibleLayer(zones);
             IEnumerable<ZoneWallObject> candidates = _activeFloorOnly
-                ? zones.Where(z => z.Layer == activeFloor)
-                : zones.Where(z => !z.InvisibleBecauseOfLayers).OrderByDescending(z => z.Layer);
+                ? zones.Where(z => z.Layer == activeFloor).OrderBy(z => z.SurfaceArea)
+                : zones.Where(z => !z.InvisibleBecauseOfLayers).OrderByDescending(z => z.Layer).ThenBy(z => z.SurfaceArea);
 
             ZoneWallObject? picked = null;
             foreach (var zone in candidates)

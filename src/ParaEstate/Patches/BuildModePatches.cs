@@ -2,6 +2,7 @@ using System.Reflection;
 using HarmonyLib;
 using ParaEstate.Services;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 
 namespace ParaEstate.Patches
@@ -48,9 +49,22 @@ namespace ParaEstate.Patches
                    UI.BuildPropertyDividerUI.Instance.IsRoomSelectToolActive;
         }
 
+        private static bool IsPointerOverAnyUI()
+        {
+            if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+                return true;
+
+            if (UI.UnitEditorWindow.Instance != null && UI.UnitEditorWindow.Instance.IsPointerOverEditorOrBadge())
+                return true;
+
+            return false;
+        }
+
         private static bool WasLeftClickPressedThisFrame()
         {
-            return Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame;
+            return Mouse.current != null &&
+                   Mouse.current.leftButton.wasPressedThisFrame &&
+                   !IsPointerOverAnyUI();
         }
 
         // -------------------------------------------------------------------------
@@ -216,7 +230,7 @@ namespace ParaEstate.Patches
 
             if (Plugin.BuildPermissions.EvaluateWallAccess(wall, player) == WallBuildPermission.None)
             {
-                Plugin.BuildPermissions.NotifyBlocked(Loc.T("build.not_own_wall"));
+                Plugin.BuildPermissions.NotifyBlocked(Plugin.BuildPermissions.GetWallNotOwnedReason(wall, player));
                 Plugin.Log.LogInfo($"[BuildMode] Blocked selecting unowned wall segment #{wall.InstanceID}");
                 __result = false;
                 return false;
@@ -238,7 +252,7 @@ namespace ParaEstate.Patches
 
             if (Plugin.BuildPermissions.EvaluateWallAccess(player.SegmentSelected, player) == WallBuildPermission.None)
             {
-                Plugin.BuildPermissions.NotifyBlocked(Loc.T("build.not_own_wall"));
+                Plugin.BuildPermissions.NotifyBlocked(Plugin.BuildPermissions.GetWallNotOwnedReason(player.SegmentSelected, player));
                 Plugin.Log.LogInfo($"[BuildMode] Deselected unowned wall segment #{player.SegmentSelected.InstanceID}");
                 player.SegmentSelected = null;
                 return false;
@@ -440,7 +454,7 @@ namespace ParaEstate.Patches
             var perm = Plugin.BuildPermissions.EvaluateWallAccess(wall, player);
             if (perm == WallBuildPermission.None)
             {
-                Plugin.BuildPermissions.NotifyBlocked(Loc.T("build.not_own_wall"));
+                Plugin.BuildPermissions.NotifyBlocked(Plugin.BuildPermissions.GetWallNotOwnedReason(wall, player));
                 return false;
             }
 
@@ -473,7 +487,7 @@ namespace ParaEstate.Patches
                 // Wall top edge / trim: allow if the player owns at least one side of the wall.
                 allowed = Plugin.BuildPermissions.EvaluateWallAccess(wall, player) != WallBuildPermission.None;
                 if (!allowed)
-                    reason = Loc.T("build.not_own_wall");
+                    reason = Plugin.BuildPermissions.GetWallNotOwnedReason(wall, player);
             }
 
             if (!allowed)
@@ -1130,7 +1144,7 @@ namespace ParaEstate.Patches
                 return true;
             }
 
-            if (IsPipetteActive(player))
+            if (IsPipetteActive(player) || IsPointerOverAnyUI())
                 return true;
 
             if (_lastPlacementItemInstanceId != root.InstanceID)
@@ -1146,7 +1160,7 @@ namespace ParaEstate.Patches
                 if (WasLeftClickPressedThisFrame() && Time.frameCount > _lastPlacementStartFrame)
                 {
                     Plugin.BuildPermissions.NotifyBlocked(reason);
-                    Plugin.Log.LogInfo($"[BuildMode] Blocked EndMoveItem.UpdateForPlayer on item #{root.InstanceID}");
+                    Plugin.Log.LogInfo($"[BuildMode] Blocked EndMoveItem.UpdateForPlayer on item #{root.InstanceID} (reason='{reason}')");
                 }
                 return false;
             }

@@ -214,6 +214,7 @@ namespace ParaEstate.UI
                 if (GUILayout.Button(scopeLabel, GUILayout.Width(72f)))
                 {
                     bool nowStaff = Plugin.ZoneRegistry.ToggleZoneStaffOnly(lotData, ownerUnit, zone.InstanceID);
+                    Plugin.SaveService.SaveCurrent();
                     string newScope = Loc.T(nowStaff ? "category.staff_only" : "category.customers");
                     _floorHighlightDirty = true;
                     _statusMessage = Loc.T("editor.status_room_staff_scope", zone.InstanceID, newScope);
@@ -229,6 +230,7 @@ namespace ParaEstate.UI
                     if (GUILayout.Button(Loc.T("editor.btn_remove"), GUILayout.Width(65f)))
                     {
                         Plugin.ZoneRegistry.UnassignZone(lotData, zone.InstanceID);
+                        Plugin.SaveService.SaveCurrent();
                         _floorHighlightDirty = true;
                     }
                 }
@@ -237,6 +239,7 @@ namespace ParaEstate.UI
                     if (GUILayout.Button(Loc.T("editor.btn_assign"), GUILayout.Width(65f)))
                     {
                         Plugin.ZoneRegistry.AssignZoneToUnit(lotData, selectedUnit, zone);
+                        Plugin.SaveService.SaveCurrent();
                         _floorHighlightDirty = true;
                     }
                 }
@@ -380,7 +383,8 @@ namespace ParaEstate.UI
                     continue;
 
                 float floorY = Services.ZoneRegistryService.GetZoneFloorWorldY(zone);
-                Vector3 worldPos = new(zone.AveragePosition.x, floorY + 0.5f, zone.AveragePosition.z);
+                Vector2 interiorXZ = Services.ZoneRegistryService.GetZoneInteriorPointXZ(zone);
+                Vector3 worldPos = new(interiorXZ.x, floorY + 0.5f, interiorXZ.y);
                 Vector3 screenPos = cam.WorldToScreenPoint(worldPos);
                 if (screenPos.z <= 0f)
                     continue;

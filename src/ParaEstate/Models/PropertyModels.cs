@@ -91,7 +91,6 @@ namespace ParaEstate.Models
 
         /// <summary>
         /// Returns true if the household owns all private (non-common) units on this lot.
-        /// When true, Build Mode boundary-wall restrictions do not apply.
         /// </summary>
         public bool OwnsAllPrivateUnits(ulong householdGuid)
         {
@@ -108,6 +107,38 @@ namespace ParaEstate.Models
                 hasAnyPrivate = true;
                 if (unit.OwnerHouseholdGuid != householdGuid)
                     return false;
+            }
+
+            return hasAnyPrivate;
+        }
+
+        /// <summary>
+        /// Returns true if the household owns and directly controls (none are leased to a tenant)
+        /// all private (non-common) units on this lot.
+        /// When true, Build Mode boundary-wall and tenancy restrictions do not apply.
+        /// </summary>
+        public bool ControlsAllPrivateUnits(ulong householdGuid)
+        {
+            if (householdGuid == 0)
+                return false;
+
+            bool hasAnyPrivate = false;
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var unit = Units[i];
+                if (unit.Category == UnitCategory.Common)
+                    continue;
+
+                hasAnyPrivate = true;
+                if (unit.OwnerHouseholdGuid != householdGuid)
+                    return false;
+
+                if (unit.Occupancy == OccupancyStatus.Rented &&
+                    unit.Lease != null &&
+                    unit.Lease.TenantHouseholdGuid != 0)
+                {
+                    return false;
+                }
             }
 
             return hasAnyPrivate;

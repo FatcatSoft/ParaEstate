@@ -1217,6 +1217,120 @@ namespace ParaEstate.Services
             return string.IsNullOrWhiteSpace(name) ? Loc.T("ownership.household_fallback", householdGuid) : name;
         }
 
+        public bool IsPlayableHousehold(ulong householdGuid)
+        {
+            if (householdGuid == 0 || HouseholdManager.Instance == null)
+                return false;
+
+            var hh = HouseholdManager.Instance.GetHouseholdByGUID(householdGuid);
+            return hh?.Data?.Characters != null && hh.Data.Characters.Count > 0;
+        }
+
+        /// <summary>
+        /// Switches the active player household to <paramref name="targetHouseholdGuid"/> living on/owning
+        /// a unit in <paramref name="lotGuid"/>, mirroring vanilla UILotInfo.ChangeHouseholdAndPlayWithLotClicked
+        /// while overriding LotPerimeterZoneObject.HouseholdOwnerGUID for the specific target household.
+        /// </summary>
+        public bool TrySwitchToHouseholdOnLot(ulong lotGuid, ulong targetHouseholdGuid, UILotInfo? lotInfo, out string message)
+        {
+            var hhMgr = HouseholdManager.Instance;
+            var lotMgr = LotManager.Instance;
+            if (targetHouseholdGuid == 0 || hhMgr == null || lotMgr == null)
+            {
+                message = Loc.T("lot_info.switch_lot_unavailable");
+                return false;
+            }
+
+            if (lotInfo != null && lotInfo.HasLotLoadingRequests())
+            {
+                message = Loc.T("lot_info.switch_loading");
+                return false;
+            }
+
+            if (hhMgr.CurrentHouseholdGUID == targetHouseholdGuid)
+            {
+                message = Loc.T("lot_info.switch_already_active");
+                return false;
+            }
+
+            var targetHh = hhMgr.GetHouseholdByGUID(targetHouseholdGuid);
+            if (targetHh?.Data?.Characters == null || targetHh.Data.Characters.Count == 0)
+            {
+                message = Loc.T("lot_info.switch_not_playable");
+                return false;
+            }
+
+            ulong canonicalLotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
+            ulong liveAssetGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(canonicalLotGuid);
+
+            LotPerimeterZoneObject? perim = null;
+            if (lotInfo != null)
+            {
+                ulong rawInfoGuid = lotInfo.GetLotGUID();
+                if (rawInfoGuid != 0)
+                    perim = ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(rawInfoGuid);
+            }
+            if (perim == null && liveAssetGuid != 0)
+                perim = ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(liveAssetGuid);
+            if (perim == null && canonicalLotGuid != 0)
+                perim = ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(canonicalLotGuid);
+
+            if (perim == null)
+            {
+                message = Loc.T("lot_info.switch_lot_unavailable");
+                return false;
+            }
+
+            // Ensure target household's OwnedLots includes this lot so ChangeHousehold loads it as a real lot.
+            EnsureLotInHouseholdOwnedList(targetHh, canonicalLotGuid != 0 ? canonicalLotGuid : lotGuid);
+            SyncPrimaryHomeToOwnedLotsOrder(targetHouseholdGuid);
+
+            try
+            {
+                if (hhMgr.HasCurrentHousehold && hhMgr.CurrentHousehold?.IsTemporaryHousehold == true)
+                {
+                    hhMgr.DiscardHousehold();
+                }
+
+                Patches.OwnershipAndPrivacyPatches.SetForcedLotPerimeterOwnerGuid(targetHouseholdGuid);
+                try
+                {
+                    lotMgr.ChangeHousehold(perim);
+                }
+                finally
+                {
+                    Patches.OwnershipAndPrivacyPatches.SetForcedLotPerimeterOwnerGuid(0);
+                }
+
+                Patches.OwnershipAndPrivacyPatches.InvalidateOwnedLotsSync();
+                hhMgr.RefreshPlayerLots();
+                Patches.OwnershipAndPrivacyPatches.EnsureCurrentHouseholdOwnedLotsSynced();
+                RoomVisibilityService.Instance?.MarkDirty();
+
+                UI.PropertyManagementModal.Instance?.Close();
+                if (lotInfo != null && lotInfo.IsVisible)
+                    lotInfo.Hide();
+
+                if (global::UI.Instance != null)
+                {
+                    var uiNewHh = global::UI.GetOrNull<UINewHousehold>(0, false);
+                    if (uiNewHh != null && uiNewHh.IsVisible)
+                        uiNewHh.Hide();
+                }
+
+                string hhName = GetHouseholdDisplayName(targetHouseholdGuid);
+                message = Loc.T("lot_info.switched_household", hhName);
+                Plugin.Log.LogInfo($"[Ownership] Switched active household to '{hhName}' ({targetHouseholdGuid}) on lot {canonicalLotGuid}.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"[Ownership] Failed to switch household to {targetHouseholdGuid} on lot {lotGuid}: {ex}");
+                message = Loc.T("lot_info.switch_lot_unavailable");
+                return false;
+            }
+        }
+
         internal void CreditHouseholdPublic(ulong householdGuid, int amount) => CreditHousehold(householdGuid, amount);
 
         internal void EnsureLotInHouseholdOwnedListPublic(AssetHousehold household, ulong lotGuid) =>

@@ -834,6 +834,138 @@ namespace ParaEstate.Services
             return false;
         }
 
+        /// <summary>
+        /// Returns true if the given lot has ParaEstate multi-property mode enabled and outputs its lot data.
+        /// </summary>
+        public bool IsMultiPropertyLot(ulong lotGuid, out LotMultiPropertyData? lotData)
+        {
+            lotData = null;
+            if (lotGuid == 0 || Plugin.SaveService?.CurrentState?.Lots == null)
+                return false;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
+            if (canonical == 0)
+                return false;
+
+            if (Plugin.SaveService.CurrentState.Lots.TryGetValue(canonical, out var found) &&
+                found != null && found.IsMultiPropertyEnabled)
+            {
+                lotData = found;
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Computes the combined estimated value of the units belonging to <paramref name="householdGuid"/>
+        /// on a multi-property lot. Returns false on vanilla lots so callers fall back to LotManager.GetLotValue.
+        /// </summary>
+        /// <param name="ownedOnly">
+        /// When true (e.g. "Own a house worth X" goals), counts only units with OwnerHouseholdGuid == householdGuid.
+        /// When false (e.g. bills/taxes), counts units effectively controlled/occupied by householdGuid.
+        /// </param>
+        public bool TryGetHouseholdLotPropertyValue(ulong lotGuid, ulong householdGuid, bool ownedOnly, out int totalValue)
+        {
+            totalValue = 0;
+            if (!IsMultiPropertyLot(lotGuid, out var lotData) || lotData == null)
+                return false;
+
+            if (householdGuid == 0)
+                return true;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
+            int sum = 0;
+            for (int i = 0; i < lotData.Units.Count; i++)
+            {
+                var unit = lotData.Units[i];
+                if (unit == null)
+                    continue;
+
+                bool matches = ownedOnly
+                    ? unit.OwnerHouseholdGuid == householdGuid
+                    : unit.GetEffectiveControllerHouseholdGuid() == householdGuid;
+
+                if (!matches)
+                    continue;
+
+                sum += Math.Max(0, Plugin.ZoneRegistry.CalculateUnitEstimatedValue(canonical, unit));
+            }
+
+            totalValue = sum;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns true if <paramref name="item"/> belongs to a unit controlled by <paramref name="householdGuid"/>
+        /// on a multi-property lot. Always returns true on vanilla (non-multi-property) lots.
+        /// </summary>
+        public bool DoesItemBelongToHouseholdOnMultiPropertyLot(ItemObjectRoot? item, ulong lotGuid, ulong householdGuid)
+        {
+            if (!IsMultiPropertyLot(lotGuid, out var lotData) || lotData == null)
+                return true;
+
+            if (item == null || householdGuid == 0)
+                return false;
+
+            if (!TryResolveItemZone(item, out _, out int zoneId, out bool isDoor, out var doorSides))
+                return false;
+
+            if (isDoor && doorSides != null)
+            {
+                if (doorSides.ZoneOnSideA.HasValue)
+                {
+                    var unitA = lotData.FindUnitByZoneId(doorSides.ZoneOnSideA.Value);
+                    if (unitA != null && unitA.GetEffectiveControllerHouseholdGuid() == householdGuid)
+                        return true;
+                }
+
+                if (doorSides.ZoneOnSideB.HasValue)
+                {
+                    var unitB = lotData.FindUnitByZoneId(doorSides.ZoneOnSideB.Value);
+                    if (unitB != null && unitB.GetEffectiveControllerHouseholdGuid() == householdGuid)
+                        return true;
+                }
+
+                return false;
+            }
+
+            var unit = lotData.FindUnitByZoneId(zoneId);
+            return unit != null && unit.GetEffectiveControllerHouseholdGuid() == householdGuid;
+        }
+
+        /// <summary>
+        /// Returns true if <paramref name="item"/> is relevant to <paramref name="character"/> on a multi-property lot:
+        /// either inside a unit controlled by their household, or inside the specific unit they are currently standing in.
+        /// Always returns true on vanilla lots.
+        /// </summary>
+        public bool DoesItemBelongToCharacterScopeOnMultiPropertyLot(ItemObjectRoot? item, ulong lotGuid, AssetCharacter? character)
+        {
+            if (!IsMultiPropertyLot(lotGuid, out var lotData) || lotData == null)
+                return true;
+
+            if (item == null || character == null)
+                return false;
+
+            ulong hhGuid = GetCharacterHouseholdGuid(character);
+            if (hhGuid != 0 && DoesItemBelongToHouseholdOnMultiPropertyLot(item, lotGuid, hhGuid))
+                return true;
+
+            if (character.Data != null &&
+                TryResolveItemZone(item, out ulong itemLotGuid, out int itemZoneId, out _, out _) &&
+                Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(character.Data.Position, out ulong charLotGuid, out var charZone, itemLotGuid) &&
+                charLotGuid == itemLotGuid &&
+                charZone != null)
+            {
+                var charUnit = lotData.FindUnitByZoneId(charZone.InstanceID);
+                var itemUnit = lotData.FindUnitByZoneId(itemZoneId);
+                if (charUnit != null && itemUnit != null && charUnit.UnitId == itemUnit.UnitId)
+                    return true;
+            }
+
+            return false;
+        }
+
         internal static ulong GetCharacterHouseholdGuid(AssetCharacter character)
         {
             if (character.Household != null)

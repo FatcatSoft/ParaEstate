@@ -15,9 +15,16 @@ namespace ParaEstate.Patches
         private static readonly NavMeshPath SharedCheckPath = new();
         [System.ThreadStatic]
         private static AssetCharacter? _activeItemFinderCharacter;
+        [System.ThreadStatic]
+        private static ulong _forcedLotPerimeterOwnerGuid;
         private static int _ownershipSyncVersion = 1;
         private static int _lastSyncedOwnershipVersion = -1;
         private static ulong _lastSyncedHouseholdGuid;
+
+        internal static void SetForcedLotPerimeterOwnerGuid(ulong householdGuid)
+        {
+            _forcedLotPerimeterOwnerGuid = householdGuid;
+        }
 
         internal static void InvalidateOwnedLotsSync()
         {
@@ -128,6 +135,12 @@ namespace ParaEstate.Patches
 
         internal static void OnLotPerimeterHouseholdOwnerGuid(LotPerimeterZoneObject __instance, ref ulong __result)
         {
+            if (_forcedLotPerimeterOwnerGuid != 0)
+            {
+                __result = _forcedLotPerimeterOwnerGuid;
+                return;
+            }
+
             if (__instance == null || __result != 0 || HouseholdManager.Instance == null)
                 return;
 
@@ -399,6 +412,72 @@ namespace ParaEstate.Patches
                     __result = false;
                 }
             }
+        }
+
+        /// <summary>
+        /// Prefix on TownWaypointManager.TryGetValidPosition(int navmeshMask, Vector3 startPosition, ref Vector3 result):
+        /// Vanilla calls RaycastSystem.Cast(..., distance: 10f, includeInvisibleFloors: false), which punches straight
+        /// through hidden upper floors when the camera is far away or on a lower floor, dropping an upper-floor GoHome
+        /// target down onto a neighbor's apartment below (where GetCharacterPath then blocks & cancels it).
+        /// For points on/near multi-property lots, resolve on the target's actual floor elevation first (using dynamic
+        /// zone floor/room heights and includeInvisibleFloors: true) before falling back to vanilla.
+        /// </summary>
+        internal static bool OnTownWaypointTryGetValidPositionPrefix(
+            int navmeshMask,
+            Vector3 startPosition,
+            ref Vector3 result,
+            ref bool __result)
+        {
+            if (!Plugin.ZoneRegistry.IsPointNearAnyMultiPropertyLotXZ(startPosition))
+                return true;
+
+            float refFloorY = startPosition.y;
+            float maxAboveFloor = 0.65f;
+            float maxBelowFloor = 0.45f;
+
+            if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(startPosition, out _, out var targetZone) && targetZone != null)
+            {
+                refFloorY = Services.ZoneRegistryService.GetZoneFloorWorldY(targetZone);
+                float roomHeight = Services.ZoneRegistryService.GetZoneRoomHeight(targetZone, refFloorY);
+                maxAboveFloor = Mathf.Min(0.65f, Mathf.Max(0.25f, roomHeight - 0.1f));
+            }
+
+            // 1. Direct same-floor NavMesh sample (startPosition is usually already a validated NavMesh point).
+            if (NavMesh.SamplePosition(startPosition, out var directHit, 1.0f, navmeshMask) &&
+                directHit.position.y >= refFloorY - maxBelowFloor &&
+                directHit.position.y <= refFloorY + maxAboveFloor)
+            {
+                result = directHit.position;
+                __result = true;
+                return false;
+            }
+
+            // 2. Short downward raycast INCLUDING invisible upper floors so hidden floors are never punched through.
+            float castDistance = Mathf.Clamp((startPosition.y + 1.0f) - (refFloorY - maxBelowFloor), 1.5f, 3.0f);
+            var (rayHit, _, _) = RaycastSystem.Cast(
+                startPosition + Vector3.up,
+                Vector3.down,
+                castDistance,
+                includeTerrain: true,
+                includeFloor: true,
+                includeWalls: true,
+                includeObjects: true,
+                includeWidgets: false,
+                includeInvisibleObjects: false,
+                includeInvisibleWalls: false,
+                includeInvisibleFloors: true);
+
+            if (rayHit.collider != null &&
+                NavMesh.SamplePosition(rayHit.point, out var rayNavHit, 1.0f, navmeshMask) &&
+                rayNavHit.position.y >= refFloorY - maxBelowFloor &&
+                rayNavHit.position.y <= refFloorY + maxAboveFloor)
+            {
+                result = rayNavHit.position;
+                __result = true;
+                return false;
+            }
+
+            return true;
         }
 
         internal static bool OnGetCharacterPathPrefix(AssetCharacter assetCharacter, Vector3 targetPosition, ref NavMeshPath __result)

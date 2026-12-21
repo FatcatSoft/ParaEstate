@@ -613,11 +613,13 @@ namespace ParaEstate.UI
             if (selectedUnit.ZoneInstanceIds.Contains(wallZone.InstanceID))
             {
                 Plugin.ZoneRegistry.UnassignZone(lotData, wallZone.InstanceID);
+                Plugin.SaveService.SaveCurrent();
                 _statusMessage = Loc.T("editor.status_room_unassigned", wallZone.InstanceID);
             }
             else
             {
                 Plugin.ZoneRegistry.AssignZoneToUnit(lotData, selectedUnit, wallZone);
+                Plugin.SaveService.SaveCurrent();
                 _statusMessage = Loc.T("editor.status_room_assigned", wallZone.InstanceID, selectedUnit.DisplayName);
             }
 
@@ -640,8 +642,8 @@ namespace ParaEstate.UI
 
             int activeLayer = ZoneRegistryService.GetHighestVisibleLayer(zones);
             IEnumerable<ZoneWallObject> candidates = _onlyVisibleFloorLabels
-                ? zones.Where(z => z.Layer == activeLayer)
-                : zones.Where(z => !z.InvisibleBecauseOfLayers).OrderByDescending(z => z.Layer);
+                ? zones.Where(z => z.Layer == activeLayer).OrderBy(z => z.SurfaceArea)
+                : zones.Where(z => !z.InvisibleBecauseOfLayers).OrderByDescending(z => z.Layer).ThenBy(z => z.SurfaceArea);
 
             foreach (var zone in candidates)
             {
@@ -1049,14 +1051,27 @@ namespace ParaEstate.UI
                     ? NativeUIStyles.GetDefaultUnitName(lotData, _newUnitCategory)
                     : _newUnitName.Trim();
 
+                ulong defaultCommercialLotType = 0;
+                if (_newUnitCategory == UnitCategory.Commercial)
+                {
+                    ulong candidateLt = lotData.OriginalLotTypeGuid;
+                    if (candidateLt == 0)
+                        candidateLt = LotManager.Instance?.GetLotByGUID(_activeLotGuid)?.Data?.LotTypeGUID ?? 0;
+
+                    var lt = Plugin.MixedUse.GetLotType(candidateLt);
+                    if (lt != null && lt.CanBeVisitedByPlayer && !lt.CanPurchase)
+                        defaultCommercialLotType = lt.GUID;
+                }
+
                 var unit = new PropertyUnit
                 {
                     DisplayName = name,
                     Category = _newUnitCategory,
                     CommonAccess = _newCommonAccess,
-                    Occupancy = _newUnitCategory == UnitCategory.Common
-                        ? OccupancyStatus.Unassigned
-                        : OccupancyStatus.ForSale
+                    CommercialLotTypeGuid = defaultCommercialLotType,
+                    Occupancy = _newUnitCategory == UnitCategory.Residential
+                        ? OccupancyStatus.ForSale
+                        : OccupancyStatus.Unassigned
                 };
 
                 lotData.Units.Add(unit);
@@ -1159,6 +1174,23 @@ namespace ParaEstate.UI
             if (GUILayout.Button(FormatCategory(unit.Category), GUILayout.Width(95f)))
             {
                 unit.Category = (UnitCategory)(((int)unit.Category + 1) % 3);
+                if (unit.Category == UnitCategory.Common)
+                {
+                    unit.OwnerHouseholdGuid = 0;
+                    unit.Occupancy = OccupancyStatus.Unassigned;
+                }
+                else if (unit.Category == UnitCategory.Commercial &&
+                         unit.OwnerHouseholdGuid == 0 &&
+                         unit.Occupancy == OccupancyStatus.ForSale)
+                {
+                    unit.Occupancy = OccupancyStatus.Unassigned;
+                }
+                else if (unit.Category == UnitCategory.Residential &&
+                         unit.OwnerHouseholdGuid == 0 &&
+                         unit.Occupancy == OccupancyStatus.Unassigned)
+                {
+                    unit.Occupancy = OccupancyStatus.ForSale;
+                }
                 _floorHighlightDirty = true;
             }
             if (unit.Category == UnitCategory.Common)
@@ -1230,14 +1262,47 @@ namespace ParaEstate.UI
                     _showCompanyDropdown = false;
                 _dropdownScroll = Vector2.zero;
             }
-            if (unit.OwnerHouseholdGuid == 0 && unit.Occupancy != OccupancyStatus.Rented)
             {
-                bool isTownOp = unit.Occupancy == OccupancyStatus.Unassigned;
-                if (GUILayout.Button(Loc.T(isTownOp ? "editor.btn_town_op" : "editor.btn_vacant"), GUILayout.Width(72f)))
+                bool isTownOp = unit.IsTownOperated();
+                Color prevBg = GUI.backgroundColor;
+                if (isTownOp)
+                    GUI.backgroundColor = new Color(0.24f, 0.66f, 0.56f, 1f);
+
+                string toggleLabel = isTownOp
+                    ? Loc.T("editor.btn_town_op")
+                    : (unit.OwnerHouseholdGuid == 0 && unit.Occupancy == OccupancyStatus.ForSale
+                        ? Loc.T("editor.btn_vacant")
+                        : Loc.T("editor.btn_town_op"));
+
+                if (GUILayout.Button(toggleLabel, GUILayout.Width(72f)))
                 {
-                    unit.Occupancy = isTownOp ? OccupancyStatus.ForSale : OccupancyStatus.Unassigned;
-                    _statusMessage = Loc.T(unit.Occupancy == OccupancyStatus.Unassigned ? "editor.status_town_op" : "editor.status_vacant", unit.DisplayName);
+                    if (isTownOp)
+                    {
+                        unit.Occupancy = OccupancyStatus.ForSale;
+                        Plugin.SaveService.SaveCurrent();
+                        RoomVisibilityService.Instance?.MarkDirty();
+                        _floorHighlightDirty = true;
+                        _statusMessage = Loc.T("editor.status_vacant", unit.DisplayName);
+                    }
+                    else
+                    {
+                        if (unit.Occupancy == OccupancyStatus.Rented && unit.Lease != null && unit.Lease.TenantHouseholdGuid != 0)
+                            Plugin.Leases.TryEndLease(_activeLotGuid, unit, relistForRent: false, forfeitDeposit: false, out _);
+                        else if (unit.Occupancy == OccupancyStatus.ForRent)
+                            Plugin.Leases.TryCancelForRent(_activeLotGuid, unit, out _);
+
+                        if (unit.OwnerHouseholdGuid != 0)
+                            Plugin.Ownership.AssignUnitOwnerFree(_activeLotGuid, unit, 0);
+
+                        unit.Occupancy = OccupancyStatus.Unassigned;
+                        unit.Lease = null;
+                        Plugin.SaveService.SaveCurrent();
+                        RoomVisibilityService.Instance?.MarkDirty();
+                        _floorHighlightDirty = true;
+                        _statusMessage = Loc.T("editor.status_town_op", unit.DisplayName);
+                    }
                 }
+                GUI.backgroundColor = prevBg;
             }
             GUILayout.EndHorizontal();
 

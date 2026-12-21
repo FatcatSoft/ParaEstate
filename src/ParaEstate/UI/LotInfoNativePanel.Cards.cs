@@ -401,6 +401,10 @@ namespace ParaEstate.UI
                         width: 78f,
                         fontSize: 12.5f);
                 }
+                else if (TryGetSwitchableHousehold(unit, currentHh, out ulong tenantHhGuid))
+                {
+                    CreatePlayHouseholdButton(parent, lotInfo, lotGuid, tenantHhGuid, width: 78f);
+                }
 
                 return;
             }
@@ -432,6 +436,14 @@ namespace ParaEstate.UI
                     },
                     width: 108f,
                     fontSize: 12.5f);
+                return;
+            }
+
+            // Allow switching directly to another playable household occupying or owning this unit
+            // (works even when currentHh == 0, e.g. in Town View household selection).
+            if (TryGetSwitchableHousehold(unit, currentHh, out ulong residentHhGuid))
+            {
+                CreatePlayHouseholdButton(parent, lotInfo, lotGuid, residentHhGuid, width: 92f);
                 return;
             }
 
@@ -605,6 +617,86 @@ namespace ParaEstate.UI
 
             string ownerName = Plugin.Ownership.GetHouseholdDisplayName(unit.OwnerHouseholdGuid);
             return Loc.T("lot_info.detail_owned_other", ownerName);
+        }
+
+        private static bool TryGetSwitchableHousehold(PropertyUnit unit, ulong currentHh, out ulong targetHhGuid)
+        {
+            targetHhGuid = 0;
+
+            if (unit.Occupancy == OccupancyStatus.Rented && unit.Lease != null && unit.Lease.TenantHouseholdGuid != 0)
+            {
+                targetHhGuid = unit.Lease.TenantHouseholdGuid;
+            }
+            else if (unit.OwnerHouseholdGuid != 0 &&
+                     unit.Occupancy != OccupancyStatus.ForSale &&
+                     unit.Occupancy != OccupancyStatus.ForRent)
+            {
+                targetHhGuid = unit.OwnerHouseholdGuid;
+            }
+
+            if (targetHhGuid == 0 || targetHhGuid == currentHh)
+            {
+                targetHhGuid = 0;
+                return false;
+            }
+
+            if (!Plugin.Ownership.IsPlayableHousehold(targetHhGuid))
+            {
+                targetHhGuid = 0;
+                return false;
+            }
+
+            return true;
+        }
+
+        private static void CreatePlayHouseholdButton(
+            Transform parent,
+            UILotInfo lotInfo,
+            ulong lotGuid,
+            ulong targetHhGuid,
+            float width)
+        {
+            NativeUIStyles.CreateButton(
+                parent,
+                "BtnPlayHousehold",
+                Loc.T("lot_info.btn_play_household"),
+                NativeUIStyles.BuyTealColor,
+                32f,
+                () =>
+                {
+                    var hhMgr = HouseholdManager.Instance;
+                    bool isTemp = hhMgr != null &&
+                                  hhMgr.HasCurrentHousehold &&
+                                  hhMgr.CurrentHousehold?.IsTemporaryHousehold == true;
+                    if (isTemp)
+                    {
+                        string hhName = Plugin.Ownership.GetHouseholdDisplayName(targetHhGuid);
+                        NativeUIStyles.ShowConfirmation(
+                            Loc.T("lot_info.confirm_discard_temp_title"),
+                            Loc.T("lot_info.confirm_discard_temp_body", hhName),
+                            Loc.T("lot_info.btn_confirm_switch"),
+                            NativeUIStyles.BuyTealColor,
+                            () => ExecuteSwitchHousehold(lotInfo, lotGuid, targetHhGuid));
+                    }
+                    else
+                    {
+                        ExecuteSwitchHousehold(lotInfo, lotGuid, targetHhGuid);
+                    }
+                },
+                width: width,
+                fontSize: 12.5f);
+        }
+
+        private static void ExecuteSwitchHousehold(UILotInfo lotInfo, ulong lotGuid, ulong targetHhGuid)
+        {
+            if (Plugin.Ownership.TrySwitchToHouseholdOnLot(lotGuid, targetHhGuid, lotInfo, out string msg))
+            {
+                UnitEditorWindow.Instance?.ShowNotificationToast(msg);
+            }
+            else
+            {
+                UnitEditorWindow.Instance?.ShowAccessToast(msg);
+            }
         }
     }
 }

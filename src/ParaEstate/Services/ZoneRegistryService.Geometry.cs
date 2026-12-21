@@ -305,6 +305,290 @@ namespace ParaEstate.Services
             return inside;
         }
 
+        /// <summary>
+        /// Extracts a clean, deduplicated 2D XZ polygon from a ZoneWallObject's segments.
+        /// </summary>
+        internal static List<Vector2> ExtractCleanPolygonXZ(ZoneWallObject? zone)
+        {
+            var pts = new List<Vector2>();
+            if (zone?.Segments == null || zone.Segments.Count < 3)
+                return pts;
+
+            for (int i = 0; i < zone.Segments.Count; i++)
+            {
+                var node = zone.Segments[i]?.FirstNode;
+                if (node == null)
+                    continue;
+
+                Vector2 p = new(node.Position.x, node.Position.z);
+                if (pts.Count == 0 || (p - pts[pts.Count - 1]).sqrMagnitude > 1e-4f)
+                    pts.Add(p);
+            }
+
+            if (pts.Count > 1 && (pts[0] - pts[pts.Count - 1]).sqrMagnitude <= 1e-4f)
+                pts.RemoveAt(pts.Count - 1);
+
+            return pts;
+        }
+
+        /// <summary>
+        /// Ear-clipping triangulation for simple 2D XZ polygons (including concave / L-shaped / U-shaped rooms).
+        /// </summary>
+        internal static List<int> TriangulatePolygonXZ(List<Vector2> poly)
+        {
+            var result = new List<int>();
+            int n = poly.Count;
+            if (n < 3)
+                return result;
+
+            float signedArea = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 a = poly[i];
+                Vector2 b = poly[(i + 1) % n];
+                signedArea += (a.x * b.y - b.x * a.y);
+            }
+
+            var indices = new List<int>(n);
+            if (signedArea >= 0f)
+            {
+                for (int i = 0; i < n; i++) indices.Add(i);
+            }
+            else
+            {
+                for (int i = n - 1; i >= 0; i--) indices.Add(i);
+            }
+
+            static float Cross(Vector2 a, Vector2 b, Vector2 c) =>
+                (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+
+            static bool PointInTriangle(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+            {
+                float c1 = Cross(a, b, p);
+                float c2 = Cross(b, c, p);
+                float c3 = Cross(c, a, p);
+                return c1 >= -1e-5f && c2 >= -1e-5f && c3 >= -1e-5f;
+            }
+
+            int guard = n * n;
+            while (indices.Count > 3 && guard-- > 0)
+            {
+                bool earFound = false;
+                int count = indices.Count;
+
+                for (int i = 0; i < count; i++)
+                {
+                    int prevIdx = indices[(i - 1 + count) % count];
+                    int currIdx = indices[i];
+                    int nextIdx = indices[(i + 1) % count];
+
+                    Vector2 a = poly[prevIdx];
+                    Vector2 b = poly[currIdx];
+                    Vector2 c = poly[nextIdx];
+
+                    if (Cross(a, b, c) <= 1e-5f)
+                        continue;
+
+                    bool containsOther = false;
+                    for (int j = 0; j < count; j++)
+                    {
+                        int testIdx = indices[j];
+                        if (testIdx == prevIdx || testIdx == currIdx || testIdx == nextIdx)
+                            continue;
+                        if (PointInTriangle(poly[testIdx], a, b, c))
+                        {
+                            containsOther = true;
+                            break;
+                        }
+                    }
+
+                    if (containsOther)
+                        continue;
+
+                    result.Add(prevIdx);
+                    result.Add(currIdx);
+                    result.Add(nextIdx);
+                    indices.RemoveAt(i);
+                    earFound = true;
+                    break;
+                }
+
+                if (!earFound)
+                    break;
+            }
+
+            if (indices.Count == 3)
+            {
+                result.Add(indices[0]);
+                result.Add(indices[1]);
+                result.Add(indices[2]);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Returns a 2D XZ point guaranteed to lie strictly inside the room's polygon.
+        /// Uses zone.AveragePosition when inside (fast path for convex rooms); for concave / L-shaped / U-shaped
+        /// rooms where AveragePosition falls outside (often inside an adjacent hallway), picks the centroid
+        /// of the largest triangulated interior triangle.
+        /// </summary>
+        public static Vector2 GetZoneInteriorPointXZ(ZoneWallObject zone)
+        {
+            Vector2 avg = new(zone.AveragePosition.x, zone.AveragePosition.z);
+            if (IsPointInsideZoneXZ(zone, avg.x, avg.y))
+                return avg;
+
+            var poly = ExtractCleanPolygonXZ(zone);
+            if (poly.Count >= 3)
+            {
+                var tris = TriangulatePolygonXZ(poly);
+                float bestArea = -1f;
+                Vector2 bestCentroid = avg;
+                bool found = false;
+
+                for (int i = 0; i + 2 < tris.Count; i += 3)
+                {
+                    Vector2 a = poly[tris[i]];
+                    Vector2 b = poly[tris[i + 1]];
+                    Vector2 c = poly[tris[i + 2]];
+                    float twiceArea = Mathf.Abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+                    if (twiceArea <= 1e-4f || twiceArea <= bestArea)
+                        continue;
+
+                    Vector2 centroid = (a + b + c) / 3f;
+                    if (IsPointInsideZoneXZ(zone, centroid.x, centroid.y))
+                    {
+                        bestArea = twiceArea;
+                        bestCentroid = centroid;
+                        found = true;
+                    }
+                }
+
+                if (found)
+                    return bestCentroid;
+
+                // Fallback for degenerate polygons: probe slightly inset along each edge normal.
+                for (int i = 0; i < poly.Count; i++)
+                {
+                    Vector2 a = poly[i];
+                    Vector2 b = poly[(i + 1) % poly.Count];
+                    Vector2 edge = b - a;
+                    float lenSq = edge.sqrMagnitude;
+                    if (lenSq < 1e-4f)
+                        continue;
+
+                    Vector2 mid = (a + b) * 0.5f;
+                    Vector2 perp = new Vector2(-edge.y, edge.x) / Mathf.Sqrt(lenSq);
+                    Vector2 pPlus = mid + perp * 0.15f;
+                    if (IsPointInsideZoneXZ(zone, pPlus.x, pPlus.y))
+                        return pPlus;
+
+                    Vector2 pMinus = mid - perp * 0.15f;
+                    if (IsPointInsideZoneXZ(zone, pMinus.x, pMinus.y))
+                        return pMinus;
+                }
+            }
+
+            return avg;
+        }
+
+        /// <summary>
+        /// Collects multiple strictly-interior 2D XZ sample points distributed across a zone's triangulated
+        /// footprint (covering all arms of L-shaped / T-shaped hallways and merged rooms).
+        /// </summary>
+        internal static List<Vector2> SampleZoneInteriorPointsXZ(ZoneWallObject zone, int maxSamples = 8)
+        {
+            var samples = new List<Vector2>(maxSamples);
+            Vector2 primary = GetZoneInteriorPointXZ(zone);
+            if (IsPointInsideZoneXZ(zone, primary.x, primary.y))
+                samples.Add(primary);
+
+            var poly = ExtractCleanPolygonXZ(zone);
+            if (poly.Count >= 3)
+            {
+                var tris = TriangulatePolygonXZ(poly);
+                if (tris.Count >= 3)
+                {
+                    var weighted = new List<(float Area, Vector2 Centroid)>(tris.Count / 3);
+                    for (int i = 0; i + 2 < tris.Count; i += 3)
+                    {
+                        Vector2 a = poly[tris[i]];
+                        Vector2 b = poly[tris[i + 1]];
+                        Vector2 c = poly[tris[i + 2]];
+                        float twiceArea = Mathf.Abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+                        if (twiceArea <= 1e-4f)
+                            continue;
+
+                        Vector2 centroid = (a + b + c) / 3f;
+                        if (IsPointInsideZoneXZ(zone, centroid.x, centroid.y))
+                            weighted.Add((twiceArea, centroid));
+                    }
+
+                    weighted.Sort((x, y) => y.Area.CompareTo(x.Area));
+
+                    for (int i = 0; i < weighted.Count && samples.Count < maxSamples; i++)
+                    {
+                        Vector2 pt = weighted[i].Centroid;
+                        bool tooClose = false;
+                        for (int s = 0; s < samples.Count; s++)
+                        {
+                            if ((samples[s] - pt).sqrMagnitude < 0.04f)
+                            {
+                                tooClose = true;
+                                break;
+                            }
+                        }
+
+                        if (!tooClose)
+                            samples.Add(pt);
+                    }
+                }
+            }
+
+            if (samples.Count == 0)
+                samples.Add(primary);
+
+            return samples;
+        }
+
+        /// <summary>
+        /// Computes the squared 2D XZ distance from <paramref name="point"/> to the nearest edge of
+        /// <paramref name="zone"/>'s polygon (returns 0 if the point is inside the polygon).
+        /// </summary>
+        internal static float DistanceSqPointToZonePolygonXZ(ZoneWallObject zone, Vector2 point)
+        {
+            if (IsPointInsideZoneXZ(zone, point.x, point.y))
+                return 0f;
+
+            var poly = ExtractCleanPolygonXZ(zone);
+            if (poly.Count < 2)
+            {
+                float dx = zone.AveragePosition.x - point.x;
+                float dz = zone.AveragePosition.z - point.y;
+                return dx * dx + dz * dz;
+            }
+
+            float bestSq = float.MaxValue;
+            int count = poly.Count;
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 a = poly[i];
+                Vector2 b = poly[(i + 1) % count];
+                Vector2 ab = b - a;
+                float abLenSq = ab.sqrMagnitude;
+                float t = abLenSq > 1e-6f
+                    ? Mathf.Clamp01(Vector2.Dot(point - a, ab) / abLenSq)
+                    : 0f;
+                Vector2 closest = a + ab * t;
+                float distSq = (point - closest).sqrMagnitude;
+                if (distSq < bestSq)
+                    bestSq = distSq;
+            }
+
+            return bestSq;
+        }
+
         public static int GetHighestVisibleLayer(IReadOnlyList<ZoneWallObject> zones)
         {
             int highest = int.MinValue;
@@ -336,6 +620,7 @@ namespace ParaEstate.Services
             }
 
             RebuildAnchorsForLot(lotData, GetLotWallZones(lotData.LotGuid));
+            RoomVisibilityService.Instance?.MarkDirty();
         }
 
         /// <summary>
@@ -350,6 +635,7 @@ namespace ParaEstate.Services
             }
 
             RebuildAnchorsForLot(lotData, GetLotWallZones(lotData.LotGuid));
+            RoomVisibilityService.Instance?.MarkDirty();
         }
 
         /// <summary>
@@ -373,6 +659,7 @@ namespace ParaEstate.Services
             }
 
             RebuildAnchorsForLot(lotData, GetLotWallZones(lotData.LotGuid));
+            RoomVisibilityService.Instance?.MarkDirty();
             return isNowStaffOnly;
         }
 

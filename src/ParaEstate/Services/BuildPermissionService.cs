@@ -117,8 +117,9 @@ namespace ParaEstate.Services
 
             activeHouseholdGuid = HouseholdManager.Instance.CurrentHouseholdGUID;
 
-            // Owning all private units on the lot grants full vanilla Build Mode permissions.
-            if (lotData.OwnsAllPrivateUnits(activeHouseholdGuid))
+            // Owning and directly controlling all private units on the lot (none leased out)
+            // grants full vanilla Build Mode permissions.
+            if (lotData.ControlsAllPrivateUnits(activeHouseholdGuid))
                 return false;
 
             return true;
@@ -166,6 +167,18 @@ namespace ParaEstate.Services
 
             var unit = lotData.FindUnitByZoneId(zoneInstanceId);
             return unit != null && unit.IsTenant(householdGuid);
+        }
+
+        /// <summary>
+        /// Returns true if the given household owns the specified room zone but is currently leasing it to a tenant.
+        /// </summary>
+        public static bool IsHouseholdLandlordOfZone(LotMultiPropertyData lotData, int zoneInstanceId, ulong householdGuid)
+        {
+            if (householdGuid == 0)
+                return false;
+
+            var unit = lotData.FindUnitByZoneId(zoneInstanceId);
+            return unit != null && unit.IsLandlord(householdGuid);
         }
 
         /// <summary>
@@ -393,9 +406,9 @@ namespace ParaEstate.Services
             var perm = EvaluateWallAccess(segment, player);
             if (perm != WallBuildPermission.Full)
             {
-                denialReason = Loc.T(perm == WallBuildPermission.None
-                    ? "build.not_own_wall"
-                    : "build.boundary_wall_paint_only");
+                denialReason = perm == WallBuildPermission.None
+                    ? GetWallNotOwnedReason(segment, player)
+                    : Loc.T("build.boundary_wall_paint_only");
                 return false;
             }
 
@@ -437,6 +450,51 @@ namespace ParaEstate.Services
         }
 
         /// <summary>
+        /// Returns true if the wall belongs to a unit owned by the active household that is currently rented to a tenant.
+        /// </summary>
+        public bool IsWallInLandlordRentedUnit(SegmentObject? segment, Player? player)
+        {
+            if (segment == null)
+                return false;
+
+            ulong lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(segment.LotPlacedOnGUID);
+            if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
+                return false;
+
+            if (Plugin.ZoneRegistry.TryGetWallSides(lotGuid, segment.InstanceID, out var sides) && sides != null)
+            {
+                if ((sides.ZoneOnSideA.HasValue && IsHouseholdLandlordOfZone(lotData, sides.ZoneOnSideA.Value, householdGuid)) ||
+                    (sides.ZoneOnSideB.HasValue && IsHouseholdLandlordOfZone(lotData, sides.ZoneOnSideB.Value, householdGuid)))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                Vector3 center = segment.GetCenter();
+                if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(center, out ulong posLot, out var zone, lotGuid) &&
+                    posLot == lotGuid && zone != null &&
+                    IsHouseholdLandlordOfZone(lotData, zone.InstanceID, householdGuid))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Returns the appropriate localized denial reason when EvaluateWallAccess returns None.
+        /// Distinguishes a landlord's currently rented unit from a wall owned by someone else.
+        /// </summary>
+        public string GetWallNotOwnedReason(SegmentObject? segment, Player? player)
+        {
+            return Loc.T(IsWallInLandlordRentedUnit(segment, player)
+                ? "build.landlord_rented_unit"
+                : "build.not_own_wall");
+        }
+
+        /// <summary>
         /// Checks whether painting/wallpapering a specific side (Side A or Side B) of a wall segment is permitted.
         /// </summary>
         public bool CanPaintWallSide(SegmentObject? segment, bool sideA, Player? player, out string? denialReason)
@@ -455,9 +513,9 @@ namespace ParaEstate.Services
             if (!sideA && perm == WallBuildPermission.SideBOnly)
                 return true;
 
-            denialReason = Loc.T(perm == WallBuildPermission.None
-                ? "build.not_own_wall"
-                : "build.paint_own_side_only");
+            denialReason = perm == WallBuildPermission.None
+                ? GetWallNotOwnedReason(segment, player)
+                : Loc.T("build.paint_own_side_only");
             return false;
         }
 
@@ -480,6 +538,12 @@ namespace ParaEstate.Services
             if (IsHouseholdTenantOfZone(lotData, platform.WallZone.InstanceID, householdGuid))
             {
                 denialReason = Loc.T("build.tenant_no_floor_replace");
+                return false;
+            }
+
+            if (IsHouseholdLandlordOfZone(lotData, platform.WallZone.InstanceID, householdGuid))
+            {
+                denialReason = Loc.T("build.landlord_rented_unit");
                 return false;
             }
 
@@ -507,6 +571,12 @@ namespace ParaEstate.Services
             if (IsHouseholdTenantOfZone(lotData, platform.WallZone.InstanceID, householdGuid))
             {
                 denialReason = Loc.T("build.tenant_no_floor_structure");
+                return false;
+            }
+
+            if (IsHouseholdLandlordOfZone(lotData, platform.WallZone.InstanceID, householdGuid))
+            {
+                denialReason = Loc.T("build.landlord_rented_unit");
                 return false;
             }
 
@@ -542,6 +612,15 @@ namespace ParaEstate.Services
 
             if (Plugin.Ownership.DoesHouseholdControlAnyUnitOnLot(lotGuid, householdGuid))
                 return true;
+
+            for (int i = 0; i < lotData.Units.Count; i++)
+            {
+                if (lotData.Units[i].IsLandlord(householdGuid))
+                {
+                    denialReason = Loc.T("build.landlord_rented_unit");
+                    return false;
+                }
+            }
 
             denialReason = Loc.T("build.no_owned_unit_on_lot");
             return false;
@@ -641,6 +720,12 @@ namespace ParaEstate.Services
                     denialReason = Loc.T("build.tenant_no_new_walls");
                     return false;
                 }
+
+                if (IsHouseholdLandlordOfZone(lotData, matchedZone.InstanceID, householdGuid))
+                {
+                    denialReason = Loc.T("build.landlord_rented_unit");
+                    return false;
+                }
             }
 
             denialReason = Loc.T("build.new_walls_owned_only");
@@ -718,9 +803,12 @@ namespace ParaEstate.Services
                     var endZone = FindZoneOnFloor(sx, sz);
                     if (endZone == null || !DoesHouseholdOwnZoneStructurally(lotData, endZone.InstanceID, householdGuid))
                     {
-                        denialReason = Loc.T(endZone != null && IsHouseholdTenantOfZone(lotData, endZone.InstanceID, householdGuid)
-                            ? "build.tenant_no_new_walls"
-                            : "build.new_walls_owned_only");
+                        if (endZone != null && IsHouseholdTenantOfZone(lotData, endZone.InstanceID, householdGuid))
+                            denialReason = Loc.T("build.tenant_no_new_walls");
+                        else if (endZone != null && IsHouseholdLandlordOfZone(lotData, endZone.InstanceID, householdGuid))
+                            denialReason = Loc.T("build.landlord_rented_unit");
+                        else
+                            denialReason = Loc.T("build.new_walls_owned_only");
                         return false;
                     }
                 }
@@ -744,6 +832,13 @@ namespace ParaEstate.Services
                         denialReason = Loc.T("build.tenant_no_new_walls");
                         return false;
                     }
+
+                    if (IsHouseholdLandlordOfZone(lotData, zSide1.InstanceID, householdGuid) ||
+                        IsHouseholdLandlordOfZone(lotData, zSide2.InstanceID, householdGuid))
+                    {
+                        denialReason = Loc.T("build.landlord_rented_unit");
+                        return false;
+                    }
                 }
             }
 
@@ -756,6 +851,12 @@ namespace ParaEstate.Services
                 if (IsHouseholdTenantOfZone(lotData, centerZone.InstanceID, householdGuid))
                 {
                     denialReason = Loc.T("build.tenant_no_new_walls");
+                    return false;
+                }
+
+                if (IsHouseholdLandlordOfZone(lotData, centerZone.InstanceID, householdGuid))
+                {
+                    denialReason = Loc.T("build.landlord_rented_unit");
                     return false;
                 }
             }
@@ -864,7 +965,7 @@ namespace ParaEstate.Services
 
                 if (perm == WallBuildPermission.None)
                 {
-                    denialReason = Loc.T("build.not_own_wall");
+                    denialReason = GetWallNotOwnedReason(wallSegment, player);
                     return false;
                 }
 
@@ -937,6 +1038,12 @@ namespace ParaEstate.Services
                     return true;
                 }
 
+                if (IsHouseholdLandlordOfZone(lotData, floorZone.InstanceID, hhGuid))
+                {
+                    denialReason = Loc.T("build.landlord_rented_unit");
+                    return false;
+                }
+
                 denialReason = Loc.T("build.items_own_unit_or_common");
                 return false;
             }
@@ -964,6 +1071,12 @@ namespace ParaEstate.Services
                     DoesHouseholdControlUnitOnFloor(lotGuid, fallbackLotData, householdGuid, zone.Layer))
                 {
                     return true;
+                }
+
+                if (IsHouseholdLandlordOfZone(fallbackLotData, zone.InstanceID, householdGuid))
+                {
+                    denialReason = Loc.T("build.landlord_rented_unit");
+                    return false;
                 }
             }
             else

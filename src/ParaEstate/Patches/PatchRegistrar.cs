@@ -213,6 +213,11 @@ namespace ParaEstate.Patches
                 label: "PathfindingManager.GetCharacterPath");
 
             TryPatch(
+                AccessTools.Method(typeof(TownWaypointManager), nameof(TownWaypointManager.TryGetValidPosition)),
+                prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnTownWaypointTryGetValidPositionPrefix)),
+                label: "TownWaypointManager.TryGetValidPosition");
+
+            TryPatch(
                 AccessTools.Method(typeof(OpenNPCPickerAndInjectTownAutonomyRuleTargettingOwnLotProcessor), "OnUserSelectedCharacters"),
                 prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnNpcPickerInviteCharactersPrefix)),
                 label: "OpenNPCPickerAndInjectTownAutonomyRuleTargettingOwnLotProcessor.OnUserSelectedCharacters");
@@ -687,6 +692,77 @@ namespace ParaEstate.Patches
                 AccessTools.Method(typeof(UIPremadeLotSelection), "ResetUIElements"),
                 postfix: AccessTools.Method(typeof(WorkshopBlueprintPatches), nameof(WorkshopBlueprintPatches.OnPremadeLotSelectionResetUIElementsPostfix)),
                 label: "UIPremadeLotSelection.ResetUIElements");
+
+            // Phase 8: Unit-Scoped Valuation, Bills & Life Goals / Lot Item Evaluators
+            TryPatch(
+                AccessTools.Method(typeof(CharacterOwnsLotOfValueEvaluator), nameof(CharacterOwnsLotOfValueEvaluator.EvaluateSince)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnCharacterOwnsLotOfValueEvaluateSince)),
+                label: "CharacterOwnsLotOfValueEvaluator.EvaluateSince");
+
+            TryPatch(
+                AccessTools.Method(typeof(LotValueScoreMultiplierEvaluator), nameof(LotValueScoreMultiplierEvaluator.EvaluateFloat)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnLotValueScoreMultiplierEvaluateFloat)),
+                label: "LotValueScoreMultiplierEvaluator.EvaluateFloat");
+
+            TryPatch(
+                AccessTools.Method(typeof(TotalValueOfItemsWithTagEvaluator), nameof(TotalValueOfItemsWithTagEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnTotalValueOfItemsWithTagEvaluate)),
+                label: "TotalValueOfItemsWithTagEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasANumberOfItemsInLotWithValueEvaluator), nameof(HasANumberOfItemsInLotWithValueEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasANumberOfItemsInLotWithValueEvaluate)),
+                label: "HasANumberOfItemsInLotWithValueEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasANumberOfItemsInLotWithValueEvaluator), nameof(HasANumberOfItemsInLotWithValueEvaluator.EvaluateSince)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasANumberOfItemsInLotWithValueEvaluateSince)),
+                label: "HasANumberOfItemsInLotWithValueEvaluator.EvaluateSince");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasANumberOfItemsInLotEvaluator), nameof(HasANumberOfItemsInLotEvaluator.EvaluateSince)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasANumberOfItemsInLotEvaluateSince)),
+                label: "HasANumberOfItemsInLotEvaluator.EvaluateSince");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasItemInLotsEvaluator), nameof(HasItemInLotsEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasItemInLotsEvaluate)),
+                label: "HasItemInLotsEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasItemWithTagInLotsEvaluator), nameof(HasItemWithTagInLotsEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasItemWithTagInLotsEvaluate)),
+                label: "HasItemWithTagInLotsEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasItemsInLotsMadeBySelfEvaluator), nameof(HasItemsInLotsMadeBySelfEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasItemsInLotsMadeBySelfEvaluate)),
+                label: "HasItemsInLotsMadeBySelfEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(HasItemsInLotsMadeBySelfEvaluator), nameof(HasItemsInLotsMadeBySelfEvaluator.EvaluateSince)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnHasItemsInLotsMadeBySelfEvaluateSince)),
+                label: "HasItemsInLotsMadeBySelfEvaluator.EvaluateSince");
+
+            TryPatch(
+                AccessTools.Method(typeof(LotHasBrokenItemOfTagEvaluator), nameof(LotHasBrokenItemOfTagEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnLotHasBrokenItemOfTagEvaluate)),
+                label: "LotHasBrokenItemOfTagEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(LotHasItemWithStateEvaluator), nameof(LotHasItemWithStateEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnLotHasItemWithStateEvaluate)),
+                label: "LotHasItemWithStateEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(LotHasItemOfTagWithStateEvaluator), nameof(LotHasItemOfTagWithStateEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnLotHasItemOfTagWithStateEvaluate)),
+                label: "LotHasItemOfTagWithStateEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(LotHasAtLeastOneItemOnFireEvaluator), nameof(LotHasAtLeastOneItemOnFireEvaluator.Evaluate)),
+                prefix: AccessTools.Method(typeof(UnitValuationAndGoalsPatches), nameof(UnitValuationAndGoalsPatches.OnLotHasAtLeastOneItemOnFireEvaluate)),
+                label: "LotHasAtLeastOneItemOnFireEvaluator.Evaluate");
 
             Plugin.Log.LogInfo(
                 $"[Harmony] Patch summary: {report.TotalApplied} applied " +

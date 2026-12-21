@@ -35,6 +35,7 @@ namespace ParaEstate.UI
         private string _statusBanner = string.Empty;
         private bool _showVenueDropdown;
         private bool _showCompanyDropdown;
+        private bool _onlyUnhousedCandidates;
         private GameObject? _liveBarButtonGo;
 
         private void Awake()

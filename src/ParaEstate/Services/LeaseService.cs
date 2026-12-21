@@ -78,7 +78,123 @@ namespace ParaEstate.Services
         /// Returns up to 3 candidate NPC households interested in renting the given unit,
         /// filtered by rent fairness and seeded by the current in-game day so the pool refreshes daily.
         /// </summary>
-        public List<AssetHousehold> GetCandidateTenantHouseholds(ulong lotGuid, PropertyUnit unit)
+        /// <summary>
+        /// Returns true if the household is an active, non-empty playable household with at least
+        /// one valid character asset (filtering out placeholder/ghost households like "The New Household").
+        /// </summary>
+        public static bool HasValidPlayableMembers(AssetHousehold? hh, out int validMemberCount)
+        {
+            validMemberCount = 0;
+            if (hh == null || hh.GUID == 0 || hh.Data == null)
+                return false;
+            if (hh.IsTemporaryHousehold || hh.IsTutorialHousehold)
+                return false;
+
+            var chars = hh.Data.Characters;
+            if (chars == null || chars.Count == 0)
+                return false;
+
+            var assetMgr = AssetManager.Instance;
+            if (assetMgr == null)
+            {
+                validMemberCount = chars.Count;
+                return validMemberCount > 0;
+            }
+
+            for (int i = 0; i < chars.Count; i++)
+            {
+                if (chars[i] != 0 && assetMgr.GetCharacter(chars[i]) != null)
+                    validMemberCount++;
+            }
+
+            return validMemberCount > 0;
+        }
+
+        /// <summary>
+        /// Checks whether an NPC household currently owns a home (vanilla lot or residential unit) in town,
+        /// returning the first valid home's address/label when available.
+        /// </summary>
+        public bool TryGetHouseholdExistingTownHome(AssetHousehold? hh, out string homeLabel, out int homeCount)
+        {
+            homeLabel = string.Empty;
+            homeCount = 0;
+
+            if (hh?.Data == null)
+                return false;
+
+            var homeLotGuids = new List<ulong>();
+
+            // 1. Check valid owned AssetLots in the household's vanilla OwnedLots list.
+            var ownedLots = hh.Data.OwnedLots;
+            if (ownedLots != null)
+            {
+                for (int i = 0; i < ownedLots.Count; i++)
+                {
+                    ulong guid = ownedLots[i];
+                    if (guid == 0 || !ZoneRegistryService.IsValidAssetLotGuid(guid))
+                        continue;
+
+                    ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(guid);
+                    if (canonical != 0 && !homeLotGuids.Contains(canonical))
+                        homeLotGuids.Add(canonical);
+                }
+            }
+
+            // 2. Also check any residential units owned or rented by this household across multi-property lots.
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots != null)
+            {
+                foreach (var kvp in lots)
+                {
+                    var ld = kvp.Value;
+                    if (ld == null || !ld.IsMultiPropertyEnabled)
+                        continue;
+
+                    for (int i = 0; i < ld.Units.Count; i++)
+                    {
+                        var u = ld.Units[i];
+                        if (u.Category != UnitCategory.Residential)
+                            continue;
+
+                        bool occupies = u.OwnerHouseholdGuid == hh.GUID || u.IsTenant(hh.GUID);
+                        if (occupies && !homeLotGuids.Contains(kvp.Key))
+                            homeLotGuids.Add(kvp.Key);
+                    }
+                }
+            }
+
+            homeCount = homeLotGuids.Count;
+            if (homeCount == 0)
+                return false;
+
+            // Resolve a human-readable address/name for the primary home lot.
+            ulong firstLot = homeLotGuids[0];
+            try
+            {
+                ulong liveGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(firstLot);
+                var perim = ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(liveGuid != 0 ? liveGuid : firstLot)
+                    ?? ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(firstLot);
+                string addr = perim?.GetAddress() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(addr))
+                {
+                    var assetLot = LotManager.Instance?.GetLotByGUID(liveGuid != 0 ? liveGuid : firstLot)
+                        ?? LotManager.Instance?.GetLotByGUID(firstLot);
+                    addr = assetLot?.GetAddress() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(addr))
+                        addr = assetLot?.PremadeLotName ?? string.Empty;
+                }
+
+                homeLabel = addr.Trim();
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogVerbose("LeaseService", ex);
+            }
+
+            return true;
+        }
+
+        public List<AssetHousehold> GetCandidateTenantHouseholds(ulong lotGuid, PropertyUnit unit, bool unhousedOnly = false)
         {
             var result = new List<AssetHousehold>();
             if (unit.Occupancy != OccupancyStatus.ForRent || unit.Lease == null || HouseholdManager.Instance?.AllHouseholds == null)
@@ -110,13 +226,12 @@ namespace ParaEstate.Services
                 maxHouseholdMembers = Math.Max(1, amenities.BedCapacity);
             }
 
-            var eligible = new List<AssetHousehold>();
+            var unhoused = new List<AssetHousehold>();
+            var housed = new List<AssetHousehold>();
 
             foreach (var hh in HouseholdManager.Instance.AllHouseholds)
             {
-                if (hh == null || hh.GUID == 0 || hh.Data == null)
-                    continue;
-                if (hh.IsTemporaryHousehold || hh.IsTutorialHousehold)
+                if (!HasValidPlayableMembers(hh, out int memberCount))
                     continue;
                 if (hh.GUID == currentPlayerHh || hh.GUID == unit.OwnerHouseholdGuid)
                     continue;
@@ -124,31 +239,30 @@ namespace ParaEstate.Services
                     continue;
                 if (DoesHouseholdControlAnyRentedUnit(hh.GUID))
                     continue;
-
-                int memberCount = Math.Max(1, hh.Data.Characters?.Count ?? 1);
                 if (memberCount > maxHouseholdMembers)
                     continue;
 
-                eligible.Add(hh);
+                bool hasHomeInTown = TryGetHouseholdExistingTownHome(hh, out _, out _);
+                if (hasHomeInTown)
+                {
+                    if (!unhousedOnly)
+                        housed.Add(hh);
+                }
+                else
+                {
+                    unhoused.Add(hh);
+                }
             }
 
-            if (eligible.Count == 0)
+            if (unhoused.Count == 0 && housed.Count == 0)
                 return result;
 
-            // 1. Strongly prefer unhoused townies (OwnedLots.Count == 0) looking for a home.
-            // 2. Next, prefer households whose size fits the unit's bed capacity closely.
-            eligible.Sort((a, b) =>
+            int CompareByBedFit(AssetHousehold a, AssetHousehold b)
             {
-                int aLots = a.Data?.OwnedLots?.Count ?? 0;
-                int bLots = b.Data?.OwnedLots?.Count ?? 0;
-                int lotsCmp = (aLots == 0 ? 0 : 1).CompareTo(bLots == 0 ? 0 : 1);
-                if (lotsCmp != 0)
-                    return lotsCmp;
-
                 if (maxHouseholdMembers < int.MaxValue)
                 {
-                    int aMembers = Math.Max(1, a.Data?.Characters?.Count ?? 1);
-                    int bMembers = Math.Max(1, b.Data?.Characters?.Count ?? 1);
+                    HasValidPlayableMembers(a, out int aMembers);
+                    HasValidPlayableMembers(b, out int bMembers);
                     int aGap = Math.Abs(maxHouseholdMembers - aMembers);
                     int bGap = Math.Abs(maxHouseholdMembers - bMembers);
                     int fitCmp = aGap.CompareTo(bGap);
@@ -157,20 +271,38 @@ namespace ParaEstate.Services
                 }
 
                 return a.GUID.CompareTo(b.GUID);
-            });
+            }
 
-            // Keep top pool (prioritizing unhoused & best-fit households) with daily variety.
+            unhoused.Sort(CompareByBedFit);
+            housed.Sort(CompareByBedFit);
+
             int daySeed = Math.Max(0, (int)(ParaTime.TotalMinutes / MinutesPerDay));
             int hash = Math.Abs(HashCode.Combine(canonicalLot, unit.UnitId, daySeed));
-            int poolSize = Math.Min(eligible.Count, Math.Max(maxCandidates * 2, 6));
-            int count = Math.Min(maxCandidates, eligible.Count);
 
-            for (int i = 0; i < count; i++)
+            void PickFromTier(List<AssetHousehold> tierList)
             {
-                int idx = (hash + i) % poolSize;
-                var picked = eligible[idx];
-                if (!result.Contains(picked))
-                    result.Add(picked);
+                if (tierList.Count == 0 || result.Count >= maxCandidates)
+                    return;
+
+                int remaining = maxCandidates - result.Count;
+                int poolSize = Math.Min(tierList.Count, Math.Max(maxCandidates * 2, 6));
+                int take = Math.Min(remaining, tierList.Count);
+
+                for (int i = 0; i < take; i++)
+                {
+                    int idx = (hash + i) % poolSize;
+                    var picked = tierList[idx];
+                    if (!result.Contains(picked))
+                        result.Add(picked);
+                }
+            }
+
+            // Strictly prioritize unhoused townies first; only spill over to existing town homeowners
+            // if unhousedOnly is off and there are not enough unhoused applicants to fill the slots.
+            PickFromTier(unhoused);
+            if (!unhousedOnly && result.Count < maxCandidates)
+            {
+                PickFromTier(housed);
             }
 
             return result;
@@ -214,7 +346,7 @@ namespace ParaEstate.Services
             }
 
             var candidate = HouseholdManager.Instance.GetHouseholdByGUID(candidateHouseholdGuid);
-            if (candidate?.Data == null)
+            if (!HasValidPlayableMembers(candidate, out _))
             {
                 message = Loc.T("lease.tenant_not_found");
                 return false;

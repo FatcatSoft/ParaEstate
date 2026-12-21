@@ -290,7 +290,9 @@ namespace ParaEstate.Services
                         if (!liveZonesById.TryGetValue(zoneId, out var zone) || zone == null)
                             continue;
 
-                        Vector3 local = zone.AveragePosition - lotCenter;
+                        Vector2 interiorXZ = ZoneRegistryService.GetZoneInteriorPointXZ(zone);
+                        Vector3 worldAnchor = new(interiorXZ.x, zone.AveragePosition.y, interiorXZ.y);
+                        Vector3 local = worldAnchor - lotCenter;
                         ub.LocalAnchors.Add(new LocalZoneAnchor
                         {
                             FloorLayer = zone.Layer,
@@ -516,13 +518,13 @@ namespace ParaEstate.Services
                     if (entry.IsStaffOnly && !unit.StaffOnlyZoneIds.Contains(liveZone.InstanceID))
                         unit.StaffOnlyZoneIds.Add(liveZone.InstanceID);
 
-                    Vector3 pos = liveZone.AveragePosition;
+                    Vector2 interiorXZ = ZoneRegistryService.GetZoneInteriorPointXZ(liveZone);
                     unit.FallbackAnchors.Add(new ZoneAnchor
                     {
                         FloorLayer = liveZone.Layer,
-                        X = pos.x,
-                        Y = pos.y,
-                        Z = pos.z,
+                        X = interiorXZ.x,
+                        Y = liveZone.AveragePosition.y,
+                        Z = interiorXZ.y,
                         IsStaffOnly = entry.IsStaffOnly
                     });
                 }
@@ -723,8 +725,28 @@ namespace ParaEstate.Services
                     return exact;
             }
 
-            // 2. Closest unclaimed ZoneWallObject on the same floor layer to (lotCenter + localAnchor).
+            // 2. Exact 2D polygon containment on the same floor layer (smallest-area tie-breaker for nested island rooms).
             Vector3 expectedWorld = lotCenter + new Vector3(anchor.LocalX, anchor.LocalY, anchor.LocalZ);
+            ZoneWallObject? containedBest = null;
+            float bestContainedArea = float.MaxValue;
+            for (int i = 0; i < liveZones.Count; i++)
+            {
+                var z = liveZones[i];
+                if (z == null || z.Layer != anchor.FloorLayer || claimedZoneIds.Contains(z.InstanceID))
+                    continue;
+
+                if (ZoneRegistryService.IsPointInsideZoneXZ(z, expectedWorld.x, expectedWorld.z) &&
+                    z.SurfaceArea < bestContainedArea)
+                {
+                    bestContainedArea = z.SurfaceArea;
+                    containedBest = z;
+                }
+            }
+
+            if (containedBest != null)
+                return containedBest;
+
+            // 3. Fallback: closest unclaimed ZoneWallObject on the same floor layer to (lotCenter + localAnchor).
             ZoneWallObject? best = null;
             float bestDistSq = 16f; // 4.0m max radius
 

@@ -16,54 +16,10 @@ namespace ParaEstate.UI
         private void DrawRoomsListSection(LotMultiPropertyData lotData, List<ZoneWallObject> zones, float bodyHeight)
         {
             var selectedUnit = lotData.Units.FirstOrDefault(u => u.UnitId == _selectedUnitId);
-            int activeLayer = ZoneRegistryService.GetHighestVisibleLayer(zones);
-
-            var unitRooms = new List<ZoneWallObject>();
-            var otherRooms = new List<ZoneWallObject>();
-            int unassignedCount = 0;
-            int microCount = 0;
-
-            for (int i = 0; i < zones.Count; i++)
-            {
-                var zone = zones[i];
-                bool isMicro = Services.ZoneRegistryService.IsMicroRoom(zone);
-                if (isMicro)
-                {
-                    microCount++;
-                    if (!_showMicroRooms)
-                        continue;
-                }
-
-                var ownerUnit = lotData.FindUnitByZoneId(zone.InstanceID);
-                if (selectedUnit != null && ownerUnit != null && ownerUnit.UnitId == selectedUnit.UnitId)
-                {
-                    unitRooms.Add(zone);
-                }
-                else
-                {
-                    if (ownerUnit == null)
-                        unassignedCount++;
-                    otherRooms.Add(zone);
-                }
-            }
-
-            unitRooms.Sort((a, b) =>
-            {
-                int layerCmp = a.Layer.CompareTo(b.Layer);
-                return layerCmp != 0 ? layerCmp : a.InstanceID.CompareTo(b.InstanceID);
-            });
-
-            // Put unassigned rooms first in the other-rooms list, then sort by floor and ID.
-            otherRooms.Sort((a, b) =>
-            {
-                bool aFree = lotData.FindUnitByZoneId(a.InstanceID) == null;
-                bool bFree = lotData.FindUnitByZoneId(b.InstanceID) == null;
-                if (aFree != bFree)
-                    return aFree ? -1 : 1;
-
-                int layerCmp = a.Layer.CompareTo(b.Layer);
-                return layerCmp != 0 ? layerCmp : a.InstanceID.CompareTo(b.InstanceID);
-            });
+            int activeLayer = _vmActiveLayer;
+            var unitRooms = _vmUnitRooms;
+            var otherRooms = _vmOtherRooms;
+            int unassignedCount = _vmUnassignedCount;
 
             // 1. Dedicated top list: rooms belonging to the currently selected unit.
             float usedTopHeight = 0f;
@@ -131,18 +87,6 @@ namespace ParaEstate.UI
                 _filterActiveFloorOnly = !_filterActiveFloorOnly;
             }
             GUI.backgroundColor = prevBg;
-
-            if (microCount > 0)
-            {
-                if (_showMicroRooms)
-                    GUI.backgroundColor = new Color(0.72f, 0.52f, 0.20f, 1f);
-                if (GUILayout.Button(Loc.T("editor.filter_micro_rooms", microCount), GUILayout.Width(78f)))
-                {
-                    _showMicroRooms = !_showMicroRooms;
-                    _floorHighlightDirty = true;
-                }
-                GUI.backgroundColor = prevBg;
-            }
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
@@ -179,7 +123,9 @@ namespace ParaEstate.UI
             ZoneWallObject zone,
             bool isInSelectedUnitPanel)
         {
-            int roomPrice = Plugin.ZoneRegistry.CalculateRoomEstimatedValue(_activeLotGuid, zone);
+            int roomPrice = _vmRoomPrices.TryGetValue(zone.InstanceID, out int cachedPrice)
+                ? cachedPrice
+                : Plugin.ZoneRegistry.CalculateRoomEstimatedValue(_activeLotGuid, zone);
 
             GUILayout.BeginHorizontal();
             if (isInSelectedUnitPanel)
@@ -216,7 +162,7 @@ namespace ParaEstate.UI
                     bool nowStaff = Plugin.ZoneRegistry.ToggleZoneStaffOnly(lotData, ownerUnit, zone.InstanceID);
                     Plugin.SaveService.SaveCurrent();
                     string newScope = Loc.T(nowStaff ? "category.staff_only" : "category.customers");
-                    _floorHighlightDirty = true;
+                    MarkViewModelDirty();
                     _statusMessage = Loc.T("editor.status_room_staff_scope", zone.InstanceID, newScope);
                 }
                 GUI.backgroundColor = prevBg;
@@ -231,7 +177,7 @@ namespace ParaEstate.UI
                     {
                         Plugin.ZoneRegistry.UnassignZone(lotData, zone.InstanceID);
                         Plugin.SaveService.SaveCurrent();
-                        _floorHighlightDirty = true;
+                        MarkViewModelDirty();
                     }
                 }
                 else
@@ -240,7 +186,7 @@ namespace ParaEstate.UI
                     {
                         Plugin.ZoneRegistry.AssignZoneToUnit(lotData, selectedUnit, zone);
                         Plugin.SaveService.SaveCurrent();
-                        _floorHighlightDirty = true;
+                        MarkViewModelDirty();
                     }
                 }
             }
@@ -379,8 +325,6 @@ namespace ParaEstate.UI
             {
                 if (_onlyVisibleFloorLabels && zone.Layer != activeLayer)
                     continue;
-                if (!_showMicroRooms && Services.ZoneRegistryService.IsMicroRoom(zone))
-                    continue;
 
                 float floorY = Services.ZoneRegistryService.GetZoneFloorWorldY(zone);
                 Vector2 interiorXZ = Services.ZoneRegistryService.GetZoneInteriorPointXZ(zone);
@@ -515,7 +459,7 @@ namespace ParaEstate.UI
             int activeLayer = ZoneRegistryService.GetHighestVisibleLayer(zones);
             var lotData = Plugin.SaveService.GetOrCreateLot(_activeLotGuid);
 
-            string stateKey = $"{_activeLotGuid}|{_selectedUnitId ?? ""}|{_onlyVisibleFloorLabels}|{activeLayer}|{_showMicroRooms}|{zones.Count}|{lotData.Units.Count}";
+            string stateKey = $"{_activeLotGuid}|{_selectedUnitId ?? ""}|{_onlyVisibleFloorLabels}|{activeLayer}|{zones.Count}|{lotData.Units.Count}";
             if (!_floorHighlightDirty && stateKey == _lastFloorHighlightKey && _floorHighlightRootGo != null && _floorHighlightRootGo.activeSelf)
                 return;
 
@@ -603,8 +547,6 @@ namespace ParaEstate.UI
                 if (zone == null || zone.Segments == null || zone.Segments.Count < 3)
                     continue;
                 if (_onlyVisibleFloorLabels && zone.Layer != activeLayer)
-                    continue;
-                if (!_showMicroRooms && Services.ZoneRegistryService.IsMicroRoom(zone))
                     continue;
 
                 var poly = ExtractCleanPolygonXZ(zone);

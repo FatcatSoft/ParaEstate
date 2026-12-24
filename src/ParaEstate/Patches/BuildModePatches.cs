@@ -18,11 +18,29 @@ namespace ParaEstate.Patches
     /// </summary>
     internal static class BuildModePatches
     {
-        private static readonly MethodInfo? UnHoverEverythingElseMethod =
-            AccessTools.Method(typeof(UpdateHover), "UnHoverEverythingElse", new[] { typeof(GameObject), typeof(Player) });
+        private static readonly System.Action<UpdateHover, GameObject?, Player>? UnHoverEverythingElseDelegate =
+            CreateOpenDelegate<System.Action<UpdateHover, GameObject?, Player>>(
+                typeof(UpdateHover), "UnHoverEverythingElse", new[] { typeof(GameObject), typeof(Player) });
 
-        private static readonly MethodInfo? UnselectEverythingElseMethod =
-            AccessTools.Method(typeof(UpdateSelect), "UnselectEverythingElse", new[] { typeof(GameObject), typeof(Player) });
+        private static readonly System.Action<UpdateSelect, GameObject?, Player>? UnselectEverythingElseDelegate =
+            CreateOpenDelegate<System.Action<UpdateSelect, GameObject?, Player>>(
+                typeof(UpdateSelect), "UnselectEverythingElse", new[] { typeof(GameObject), typeof(Player) });
+
+        private static TDelegate? CreateOpenDelegate<TDelegate>(System.Type targetType, string methodName, System.Type[] parameterTypes)
+            where TDelegate : System.Delegate
+        {
+            try
+            {
+                var method = AccessTools.Method(targetType, methodName, parameterTypes);
+                if (method != null)
+                    return (TDelegate)System.Delegate.CreateDelegate(typeof(TDelegate), method);
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.LogVerbose($"BuildModePatches.CreateOpenDelegate({targetType.Name}.{methodName})", ex);
+            }
+            return null;
+        }
 
         private static bool _wasRoomSelectToolActiveHover;
         private static bool _wasRoomSelectToolActiveSelect;
@@ -286,17 +304,30 @@ namespace ParaEstate.Patches
                 return true;
             }
 
-            // Otherwise check the 3D position under the node cursor (or snapped node).
+            // If snapping to an existing corner/wall node, allow if that node touches or lies inside
+            // any room structurally owned by the active household; EndCreateSegment will still verify
+            // that the resulting wall stays inside the owned unit.
             var stickNode = player.NodeCursor?.StickToNode;
-            var cursorPos = stickNode != null
-                ? stickNode.Position
-                : player.CurrentObjectRaycastWorldPosition;
+            if (stickNode != null)
+            {
+                if (!Plugin.BuildPermissions.CanStartWallAtNode(stickNode, player, out string? nodeReason))
+                {
+                    if (player.NodeCursor != null)
+                        player.NodeCursor.PositionIllegal = true;
 
-            int? explicitFloorLayer = stickNode != null ? stickNode.Layer : null;
-            ulong explicitLotGuid = stickNode != null ? stickNode.LotPlacedOnGUID : 0;
+                    if (WasLeftClickPressedThisFrame())
+                        Plugin.BuildPermissions.NotifyBlocked(nodeReason);
 
+                    return false;
+                }
+
+                return true;
+            }
+
+            // Otherwise check the 3D position under the node cursor.
+            var cursorPos = player.CurrentObjectRaycastWorldPosition;
             if (cursorPos != UnityEngine.Vector3.zero &&
-                !Plugin.BuildPermissions.CanBuildAtWorldPosition(cursorPos, player, out string? reason, explicitFloorLayer, explicitLotGuid))
+                !Plugin.BuildPermissions.CanBuildAtWorldPosition(cursorPos, player, out string? reason))
             {
                 if (player.NodeCursor != null)
                     player.NodeCursor.PositionIllegal = true;
@@ -1053,9 +1084,9 @@ namespace ParaEstate.Patches
                     player.WidgetHovered != null ||
                     player.SegmentSideHovered != null;
 
-                if (hasAnyHover && UnHoverEverythingElseMethod != null && __instance != null)
+                if (hasAnyHover && UnHoverEverythingElseDelegate != null && __instance != null)
                 {
-                    UnHoverEverythingElseMethod.Invoke(__instance, new object?[] { null, player });
+                    UnHoverEverythingElseDelegate(__instance, null, player);
                 }
             }
 
@@ -1082,9 +1113,9 @@ namespace ParaEstate.Patches
 
                 if (hasAnySelection)
                 {
-                    if (UnselectEverythingElseMethod != null && __instance != null)
+                    if (UnselectEverythingElseDelegate != null && __instance != null)
                     {
-                        UnselectEverythingElseMethod.Invoke(__instance, new object?[] { null, player });
+                        UnselectEverythingElseDelegate(__instance, null, player);
                     }
 
                     player.PlatformToBeSelected = null;

@@ -169,7 +169,7 @@ namespace ParaEstate.Patches
                 }
             }
 
-            _lastVisibleCount = actualVisible;
+            SetVisibleCount(actualVisible);
             return layoutChanged;
         }
 
@@ -181,7 +181,26 @@ namespace ParaEstate.Patches
                     _customItems[i].gameObject.SetActive(false);
             }
 
-            _lastVisibleCount = 0;
+            SetVisibleCount(0);
+        }
+
+        private void OnDisable()
+        {
+            SetVisibleCount(0);
+        }
+
+        private void OnDestroy()
+        {
+            SetVisibleCount(0);
+        }
+
+        private void SetVisibleCount(int newCount)
+        {
+            if (newCount == _lastVisibleCount)
+                return;
+
+            DoorVisitPatches.AdjustActiveCustomItemCount(newCount - _lastVisibleCount);
+            _lastVisibleCount = newCount;
         }
 
         private static string FormatOptionLabel(DoorVisitOption opt)
@@ -212,12 +231,38 @@ namespace ParaEstate.Patches
     /// </summary>
     internal static class DoorVisitPatches
     {
-        private static readonly FieldInfo? ListItemOwnerField =
-            AccessTools.Field(typeof(UIInteractionsListItem), "_uiInteractionsList");
-        private static readonly FieldInfo? ListItemRootField =
-            AccessTools.Field(typeof(UIInteractionsListItem), "_rootObject");
-        private static readonly FieldInfo? ListItemGreyedOutField =
-            AccessTools.Field(typeof(UIInteractionsListItem), "_isGreyedOut");
+        private static readonly AccessTools.FieldRef<UIInteractionsListItem, UIInteractionsList?>? ListItemOwnerRef =
+            CreateFieldRef<UIInteractionsList?>("_uiInteractionsList");
+        private static readonly AccessTools.FieldRef<UIInteractionsListItem, ItemObjectRoot?>? ListItemRootRef =
+            CreateFieldRef<ItemObjectRoot?>("_rootObject");
+        private static readonly AccessTools.FieldRef<UIInteractionsListItem, bool>? ListItemGreyedOutRef =
+            CreateFieldRef<bool>("_isGreyedOut");
+
+        private static int _activeCustomDoorItemCount;
+
+        private static AccessTools.FieldRef<UIInteractionsListItem, T>? CreateFieldRef<T>(string fieldName)
+        {
+            try
+            {
+                return AccessTools.FieldRefAccess<UIInteractionsListItem, T>(fieldName);
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogVerbose($"DoorVisitPatches.CreateFieldRef({fieldName})", ex);
+                return null;
+            }
+        }
+
+        internal static void AdjustActiveCustomItemCount(int delta)
+        {
+            int prev = _activeCustomDoorItemCount;
+            _activeCustomDoorItemCount += delta;
+            if (_activeCustomDoorItemCount < 0)
+                _activeCustomDoorItemCount = 0;
+
+            if ((prev == 0) != (_activeCustomDoorItemCount == 0))
+                Plugin.LogVerboseInfo($"[DoorVisit] Active custom door menu items: {prev} -> {_activeCustomDoorItemCount}");
+        }
 
         private static Setting.InteractionGroup? _emptyFallbackGroup;
 
@@ -242,9 +287,9 @@ namespace ParaEstate.Patches
             ItemObjectRoot? root,
             bool isGreyedOut)
         {
-            ListItemOwnerField?.SetValue(item, list);
-            ListItemRootField?.SetValue(item, root);
-            ListItemGreyedOutField?.SetValue(item, isGreyedOut);
+            if (ListItemOwnerRef != null) ListItemOwnerRef(item) = list;
+            if (ListItemRootRef != null) ListItemRootRef(item) = root;
+            if (ListItemGreyedOutRef != null) ListItemGreyedOutRef(item) = isGreyedOut;
         }
 
         internal static List<AssetCharacter> GetSelectedCharactersForPlayer(int playerIndex)
@@ -314,7 +359,7 @@ namespace ParaEstate.Patches
         /// </summary>
         internal static void OnItemHasInteractionsPostfix(ItemObjectRoot item, int playerIndex, ref bool __result)
         {
-            if (__result || item == null)
+            if (__result || item == null || !Plugin.AccessControl.CouldBeVisitDoor(item))
                 return;
 
             var selected = GetSelectedCharactersForPlayer(playerIndex);
@@ -334,7 +379,7 @@ namespace ParaEstate.Patches
         /// </summary>
         internal static void OnGetItemInteractionGroupPostfix(ItemObjectRoot item, ref Setting.InteractionGroup? __result)
         {
-            if (__result != null || item == null)
+            if (__result != null || item == null || !Plugin.AccessControl.CouldBeVisitDoor(item))
                 return;
 
             var selected = GetSelectedCharactersForPlayer(0);
@@ -410,7 +455,7 @@ namespace ParaEstate.Patches
         /// </summary>
         internal static bool OnListItemUpdatePrefix(UIInteractionsListItem __instance)
         {
-            if (__instance == null)
+            if (_activeCustomDoorItemCount <= 0 || __instance == null)
                 return true;
 
             if (__instance.TryGetComponent<DoorVisitListItemMarker>(out var marker) && marker.Active)
@@ -429,7 +474,7 @@ namespace ParaEstate.Patches
         /// </summary>
         internal static bool OnListItemClickedPrefix(UIInteractionsListItem __instance)
         {
-            if (__instance == null)
+            if (_activeCustomDoorItemCount <= 0 || __instance == null)
                 return true;
 
             if (!__instance.TryGetComponent<DoorVisitListItemMarker>(out var marker) || !marker.Active)

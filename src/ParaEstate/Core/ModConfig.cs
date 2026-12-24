@@ -37,6 +37,10 @@ namespace ParaEstate.Core
         public ConfigEntry<bool> CheckForUpdates { get; }
         public ConfigEntry<bool> ShowMainMenuStatus { get; }
 
+        private Key _cachedMainKey = Key.None;
+        private Key[] _cachedModKeys = Array.Empty<Key>();
+        private bool _cachedShortcutValid;
+
         public ModConfig(ConfigFile config)
         {
             Enabled = config.Bind(
@@ -126,38 +130,55 @@ namespace ParaEstate.Core
                 defaultValue: true,
                 configDescription: new ConfigDescription(
                     "Show a compact ParaEstate status and update recap card in the corner of the main menu."));
+
+            RebuildHotkeyCache();
+            DebugEditorHotkey.SettingChanged += (_, _) => RebuildHotkeyCache();
+        }
+
+        private void RebuildHotkeyCache()
+        {
+            _cachedShortcutValid = false;
+            _cachedMainKey = Key.None;
+            _cachedModKeys = Array.Empty<Key>();
+
+            var shortcut = DebugEditorHotkey.Value;
+            if (shortcut.MainKey == KeyCode.None || !TryMapKeyCode(shortcut.MainKey, out Key mainKey))
+                return;
+
+            var modsList = new System.Collections.Generic.List<Key>();
+            foreach (var mod in shortcut.Modifiers)
+            {
+                if (!TryMapKeyCode(mod, out Key modKey))
+                    return;
+                modsList.Add(modKey);
+            }
+
+            _cachedMainKey = mainKey;
+            _cachedModKeys = modsList.Count > 0 ? modsList.ToArray() : Array.Empty<Key>();
+            _cachedShortcutValid = true;
         }
 
         /// <summary>
         /// Evaluates a BepInEx KeyboardShortcut against Unity's New Input System (Keyboard.current),
         /// avoiding legacy UnityEngine.Input calls that throw when Legacy Input is disabled.
+        /// Uses a pre-mapped key cache refreshed on SettingChanged for zero per-frame allocations.
         /// </summary>
         public bool IsDebugEditorHotkeyPressed()
         {
-            if (!EnableDebugEditor.Value)
-                return false;
-
-            var shortcut = DebugEditorHotkey.Value;
-            if (shortcut.MainKey == KeyCode.None)
+            if (!EnableDebugEditor.Value || !_cachedShortcutValid)
                 return false;
 
             var keyboard = Keyboard.current;
             if (keyboard == null)
                 return false;
 
-            if (!TryMapKeyCode(shortcut.MainKey, out Key mainKey))
-                return false;
-
-            var mainControl = keyboard[mainKey];
+            var mainControl = keyboard[_cachedMainKey];
             if (mainControl == null || !mainControl.wasPressedThisFrame)
                 return false;
 
-            foreach (var mod in shortcut.Modifiers)
+            for (int i = 0; i < _cachedModKeys.Length; i++)
             {
-                if (!TryMapKeyCode(mod, out Key modKey))
-                    return false;
-
-                var modControl = keyboard[modKey];
+                var modControl = keyboard[_cachedModKeys[i]];
                 if (modControl == null || !modControl.isPressed)
                     return false;
             }

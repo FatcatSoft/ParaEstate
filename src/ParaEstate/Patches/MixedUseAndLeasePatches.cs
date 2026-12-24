@@ -58,7 +58,16 @@ namespace ParaEstate.Patches
                 item = ItemManager.Instance.GetItemByInstanceID(data.ItemInstanceID);
             }
 
-            var wallZone = item?.FloorPlacedOn?.WallZone;
+            var floorPlat = item?.FloorPlacedOn;
+            var wallZone = floorPlat != null && (!item!.IsCeilingItem || floorPlat.IsCeiling)
+                ? floorPlat.WallZone
+                : null;
+            if (wallZone == null && item != null && item.IsCeilingItem)
+            {
+                UnityEngine.Vector3 probePos = item.transform.position - UnityEngine.Vector3.up * 1.0f;
+                Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(probePos, out _, out wallZone, item.LotPlacedOnGUID);
+            }
+
             if (wallZone == null || wallZone.LotPlacedOnGUID == 0)
                 return;
 

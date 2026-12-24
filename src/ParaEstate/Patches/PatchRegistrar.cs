@@ -21,7 +21,9 @@ namespace ParaEstate.Patches
                 MethodInfo? postfix = null,
                 string label = "",
                 PatchTier tier = PatchTier.Optional,
-                MethodInfo? finalizer = null)
+                MethodInfo? finalizer = null,
+                int prefixPriority = -1,
+                int postfixPriority = -1)
             {
                 if (target == null)
                 {
@@ -40,10 +42,17 @@ namespace ParaEstate.Patches
 
                 try
                 {
+                    var prefixHm = prefix != null
+                        ? (prefixPriority >= 0 ? new HarmonyMethod(prefix, priority: prefixPriority) : new HarmonyMethod(prefix))
+                        : null;
+                    var postfixHm = postfix != null
+                        ? (postfixPriority >= 0 ? new HarmonyMethod(postfix, priority: postfixPriority) : new HarmonyMethod(postfix))
+                        : null;
+
                     harmony.Patch(
                         target,
-                        prefix != null ? new HarmonyMethod(prefix) : null,
-                        postfix != null ? new HarmonyMethod(postfix) : null,
+                        prefixHm,
+                        postfixHm,
                         finalizer: finalizer != null ? new HarmonyMethod(finalizer) : null);
 
                     if (tier == PatchTier.Core)
@@ -167,6 +176,11 @@ namespace ParaEstate.Patches
                 postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnUpdateCharacterVisualLoadedPostfix)),
                 label: "UpdateCharacterVisualLoaded.Update");
 
+            TryPatch(
+                AccessTools.Method(typeof(CharacterVisual), nameof(CharacterVisual.SetVisibility), new[] { typeof(bool) }),
+                prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnCharacterVisualSetVisibilityPrefix)),
+                label: "CharacterVisual.SetVisibility(bool)");
+
             // Privacy, pathfinding & interaction access control
             TryPatch(
                 AccessTools.Method(typeof(AutonomyManager), "GetCandidateItemsID"),
@@ -210,7 +224,9 @@ namespace ParaEstate.Patches
                 AccessTools.Method(typeof(PathfindingManager), nameof(PathfindingManager.GetCharacterPath)),
                 prefix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetCharacterPathPrefix)),
                 postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnGetCharacterPathPostfix)),
-                label: "PathfindingManager.GetCharacterPath");
+                label: "PathfindingManager.GetCharacterPath",
+                prefixPriority: Priority.High,
+                postfixPriority: Priority.Last);
 
             TryPatch(
                 AccessTools.Method(typeof(TownWaypointManager), nameof(TownWaypointManager.TryGetValidPosition)),
@@ -336,6 +352,11 @@ namespace ParaEstate.Patches
                 AccessTools.Method(typeof(IsInOwnedLotEvaluator), nameof(IsInOwnedLotEvaluator.Evaluate)),
                 postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnIsInOwnedLotEvaluate)),
                 label: "IsInOwnedLotEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(CharacterInLotOwnedByCurrentHouseholdEvaluator), nameof(CharacterInLotOwnedByCurrentHouseholdEvaluator.Evaluate)),
+                postfix: AccessTools.Method(typeof(OwnershipAndPrivacyPatches), nameof(OwnershipAndPrivacyPatches.OnCharacterInLotOwnedByCurrentHouseholdEvaluate)),
+                label: "CharacterInLotOwnedByCurrentHouseholdEvaluator.Evaluate");
 
             // Phase 3: Build Mode constraints (structural walls, Side A/B painting, floors, items)
             TryPatch(

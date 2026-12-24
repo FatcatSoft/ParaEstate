@@ -7,6 +7,7 @@
   <a href="https://store.steampowered.com/app/1118520/Paralives/"><img src="https://img.shields.io/badge/Paralives-0.1.10b.20685-1b2838?style=for-the-badge&logo=steam&logoColor=white" alt="Target Paralives Version"></a>
   <img src="https://img.shields.io/badge/BepInEx-5.x-0b7285?style=for-the-badge" alt="BepInEx 5">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="License: GPL-3.0"></a>
+  <a href="https://ko-fi.com/fatcatsoft"><img src="https://img.shields.io/badge/Ko--fi-Support%20Me-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support on Ko-fi"></a>
 </p>
 
 **ParaEstate** is an open-source **BepInEx 5** mod for **Paralives** that lets you divide any single lot into **multiple independent property units** — residential apartments, shared common areas, and commercial venues — complete with ownership, privacy, room darkening, rental leases, Build Mode protections, and Steam Workshop blueprint support.
@@ -194,6 +195,14 @@ If Paralives is not installed in `C:\Program Files (x86)\Steam\steamapps\common\
 ```
 
 </details>
+
+---
+
+## Support
+
+If you're enjoying **ParaEstate** and would like to support its ongoing development, consider buying me a coffee on Ko-fi — every contribution is greatly appreciated, though the mod will always remain free and open-source!
+
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20Me%20a%20Coffee-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/fatcatsoft)
 
 ---
 

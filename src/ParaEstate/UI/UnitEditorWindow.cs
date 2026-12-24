@@ -33,7 +33,6 @@ namespace ParaEstate.UI
         private bool _showFloorHighlights = true;
         private bool _onlyVisibleFloorLabels = true;
         private bool _pickRoomInWorld;
-        private bool _showMicroRooms;
 
         private Rect _windowRect = new(24f, 40f, 950f, 740f);
         private Vector2 _unitsScroll;
@@ -91,6 +90,179 @@ namespace ParaEstate.UI
         private Material? _floorOutlineMaterial;
         private bool _floorHighlightDirty = true;
         private string _lastFloorHighlightKey = string.Empty;
+
+        // Cached ViewModel for IMGUI OnGUI() passes (refreshed on Layout when dirty or every 0.35s)
+        // so Layout + Repaint never recalculate room/unit prices, sorts, or lot queries per frame.
+        private bool _viewModelDirty = true;
+        private float _nextViewModelRefreshTime;
+        private ulong _vmLotGuid;
+        private string? _vmSelectedUnitId;
+        private string _vmLotTitle = string.Empty;
+        private string _vmCompanySummary = string.Empty;
+        private List<AssetLot> _vmEditableLots = new();
+        private List<ZoneWallObject> _vmZones = new();
+        private int _vmMappedWalls;
+        private int _vmVisibleRoomsCount;
+        private int _vmActiveLayer;
+        private int _vmUnassignedCount;
+        private readonly List<ZoneWallObject> _vmUnitRooms = new();
+        private readonly List<ZoneWallObject> _vmOtherRooms = new();
+        private readonly Dictionary<int, int> _vmRoomPrices = new();
+        private readonly Dictionary<string, string> _vmUnitButtonLabels = new();
+
+        private void MarkViewModelDirty()
+        {
+            _viewModelDirty = true;
+            _floorHighlightDirty = true;
+        }
+
+        private void RefreshViewModelIfNeeded(LotMultiPropertyData? lotData)
+        {
+            bool isLayoutOrNonGui = Event.current == null || Event.current.type == EventType.Layout;
+            bool lotChanged = _vmLotGuid != _activeLotGuid;
+            bool stateChanged =
+                _viewModelDirty ||
+                lotChanged ||
+                _vmSelectedUnitId != _selectedUnitId ||
+                Time.unscaledTime >= _nextViewModelRefreshTime;
+
+            if (!stateChanged || (!isLayoutOrNonGui && !lotChanged))
+                return;
+
+            _viewModelDirty = false;
+            _nextViewModelRefreshTime = Time.unscaledTime + 0.35f;
+            _vmLotGuid = _activeLotGuid;
+            _vmSelectedUnitId = _selectedUnitId;
+
+            _vmEditableLots = Plugin.ZoneRegistry.GetLoadedEditableLots();
+            _vmLotTitle = _activeLotGuid == 0 ? Loc.T("editor.lot_none") : Loc.T("editor.lot_fallback_title", _activeLotGuid);
+            _vmCompanySummary = string.Empty;
+
+            if (_activeLotGuid != 0)
+            {
+                ulong liveAssetGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(_activeLotGuid);
+                var lotAsset = LotManager.Instance?.GetLotByGUID(liveAssetGuid != 0 ? liveAssetGuid : _activeLotGuid)
+                    ?? LotManager.Instance?.GetLotByGUID(_activeLotGuid);
+                if (lotAsset != null)
+                {
+                    string addr = lotAsset.GetAddress();
+                    if (!string.IsNullOrEmpty(addr))
+                        _vmLotTitle = $"{addr} ({_activeLotGuid})";
+                }
+
+                var companies = Plugin.LotIntegrity.GetLotCompanySummary(_activeLotGuid);
+                if (companies.Count > 0)
+                {
+                    var sb = new System.Text.StringBuilder();
+                    for (int i = 0; i < companies.Count; i++)
+                    {
+                        if (i > 0) sb.Append(", ");
+                        var c = companies[i];
+                        sb.Append(c.IsRabbitHole
+                            ? Loc.T("integrity.company_rabbithole_tag", c.DisplayName, c.EmployeeCount)
+                            : Loc.T("integrity.company_open_tag", c.DisplayName, c.EmployeeCount));
+                    }
+                    _vmCompanySummary = Loc.T("integrity.lot_companies_line", sb.ToString());
+                }
+            }
+
+            _vmUnitRooms.Clear();
+            _vmOtherRooms.Clear();
+            _vmRoomPrices.Clear();
+            _vmUnitButtonLabels.Clear();
+            _vmUnassignedCount = 0;
+
+            if (_activeLotGuid == 0 || lotData == null)
+            {
+                _vmZones = new List<ZoneWallObject>();
+                _vmMappedWalls = 0;
+                _vmVisibleRoomsCount = 0;
+                _vmActiveLayer = 0;
+                return;
+            }
+
+            _vmZones = Plugin.ZoneRegistry.GetLotWallZones(_activeLotGuid);
+            _vmMappedWalls = Plugin.ZoneRegistry.GetMappedWallCount(_activeLotGuid);
+            _vmActiveLayer = ZoneRegistryService.GetHighestVisibleLayer(_vmZones);
+
+            PropertyUnit? selectedUnit = null;
+            for (int i = 0; i < lotData.Units.Count; i++)
+            {
+                var unit = lotData.Units[i];
+                if (unit.UnitId == _selectedUnitId)
+                    selectedUnit = unit;
+
+                float area = Plugin.ZoneRegistry.CalculateUnitSurfaceArea(_activeLotGuid, unit);
+                int value = Plugin.ZoneRegistry.CalculateUnitEstimatedValue(_activeLotGuid, unit);
+
+                string ownerTag;
+                if (unit.Category == UnitCategory.Common)
+                {
+                    ownerTag = string.Empty;
+                }
+                else if (unit.Occupancy == OccupancyStatus.Rented && unit.Lease != null && unit.Lease.TenantHouseholdGuid != 0)
+                {
+                    ownerTag = Loc.T("editor.unit_tag_rented", Plugin.Ownership.GetHouseholdDisplayName(unit.Lease.TenantHouseholdGuid)).Trim();
+                }
+                else if (unit.Occupancy == OccupancyStatus.ForRent && unit.Lease != null)
+                {
+                    ownerTag = Loc.T("editor.unit_tag_for_rent", unit.Lease.RentPerPeriod, unit.Lease.PeriodDays).Trim();
+                }
+                else if (unit.Category == UnitCategory.Commercial && unit.OwnerHouseholdGuid == 0 && unit.Occupancy == OccupancyStatus.Unassigned)
+                {
+                    ownerTag = Loc.T("editor.unit_tag_town_business").Trim();
+                }
+                else
+                {
+                    ownerTag = Plugin.Ownership.GetHouseholdDisplayName(unit.OwnerHouseholdGuid);
+                }
+
+                int unitRoomCount = Plugin.ZoneRegistry.CountSignificantUnitRooms(_activeLotGuid, unit);
+
+                string line1 = $"<b>{unit.DisplayName}</b>  [{FormatCategoryBadge(unit)}]";
+                string stats = $"{Loc.T("lot_info.rooms_short", unitRoomCount)}  •  {area:0.#}m²  •  ${value}";
+                string line2 = string.IsNullOrEmpty(ownerTag) ? stats : $"{ownerTag}  •  {stats}";
+                _vmUnitButtonLabels[unit.UnitId] = $"{line1}\n{line2}";
+            }
+
+            for (int i = 0; i < _vmZones.Count; i++)
+            {
+                var zone = _vmZones[i];
+
+                _vmRoomPrices[zone.InstanceID] = Plugin.ZoneRegistry.CalculateRoomEstimatedValue(_activeLotGuid, zone);
+
+                var ownerUnit = lotData.FindUnitByZoneId(zone.InstanceID);
+                if (selectedUnit != null && ownerUnit != null && ownerUnit.UnitId == selectedUnit.UnitId)
+                {
+                    _vmUnitRooms.Add(zone);
+                }
+                else
+                {
+                    if (ownerUnit == null)
+                        _vmUnassignedCount++;
+                    _vmOtherRooms.Add(zone);
+                }
+            }
+
+            _vmVisibleRoomsCount = _vmZones.Count;
+
+            _vmUnitRooms.Sort((a, b) =>
+            {
+                int layerCmp = a.Layer.CompareTo(b.Layer);
+                return layerCmp != 0 ? layerCmp : a.InstanceID.CompareTo(b.InstanceID);
+            });
+
+            _vmOtherRooms.Sort((a, b) =>
+            {
+                bool aFree = lotData.FindUnitByZoneId(a.InstanceID) == null;
+                bool bFree = lotData.FindUnitByZoneId(b.InstanceID) == null;
+                if (aFree != bFree)
+                    return aFree ? -1 : 1;
+
+                int layerCmp = a.Layer.CompareTo(b.Layer);
+                return layerCmp != 0 ? layerCmp : a.InstanceID.CompareTo(b.InstanceID);
+            });
+        }
 
         private void Awake()
         {
@@ -647,9 +819,6 @@ namespace ParaEstate.UI
 
             foreach (var zone in candidates)
             {
-                if (!_showMicroRooms && Services.ZoneRegistryService.IsMicroRoom(zone))
-                    continue;
-
                 float planeY = Services.ZoneRegistryService.GetZoneFloorWorldY(zone);
                 var floorPlane = new Plane(Vector3.up, new Vector3(0f, planeY, 0f));
                 if (!floorPlane.Raycast(ray, out float enter) || enter <= 0f)
@@ -685,10 +854,13 @@ namespace ParaEstate.UI
         {
             GUILayout.BeginVertical(GUILayout.ExpandHeight(true));
 
+            var lotData = _activeLotGuid != 0 ? Plugin.SaveService.GetOrCreateLot(_activeLotGuid) : null;
+            RefreshViewModelIfNeeded(lotData);
+
             DrawLotHeader();
             GUILayout.Space(6f);
 
-            if (_activeLotGuid == 0)
+            if (_activeLotGuid == 0 || lotData == null)
             {
                 GUILayout.Label(Loc.T("editor.no_lot_detected"));
                 GUILayout.EndVertical();
@@ -696,9 +868,8 @@ namespace ParaEstate.UI
                 return;
             }
 
-            var lotData = Plugin.SaveService.GetOrCreateLot(_activeLotGuid);
-            var zones = Plugin.ZoneRegistry.GetLotWallZones(_activeLotGuid);
-            int mappedWalls = Plugin.ZoneRegistry.GetMappedWallCount(_activeLotGuid);
+            var zones = _vmZones;
+            int mappedWalls = _vmMappedWalls;
 
             GUILayout.BeginHorizontal();
             bool enabled = GUILayout.Toggle(lotData.IsMultiPropertyEnabled, Loc.T("editor.toggle_multi_property"));
@@ -718,26 +889,27 @@ namespace ParaEstate.UI
                         if (initialUnit != null)
                             _selectedUnitId = initialUnit.UnitId;
                         lotData = Plugin.SaveService.GetOrCreateLot(_activeLotGuid);
-                        zones = Plugin.ZoneRegistry.GetLotWallZones(_activeLotGuid);
-                        mappedWalls = Plugin.ZoneRegistry.GetMappedWallCount(_activeLotGuid);
+                        MarkViewModelDirty();
+                        RefreshViewModelIfNeeded(lotData);
+                        zones = _vmZones;
+                        mappedWalls = _vmMappedWalls;
                     }
                     else
                     {
                         lotData.IsMultiPropertyEnabled = true;
+                        MarkViewModelDirty();
                     }
                     _statusMessage = Loc.T("editor.status_multi_enabled");
                 }
                 else
                 {
                     lotData.IsMultiPropertyEnabled = false;
+                    MarkViewModelDirty();
                     _statusMessage = Loc.T("editor.status_multi_disabled");
                 }
             }
             GUILayout.FlexibleSpace();
-            int visibleRoomsCount = _showMicroRooms
-                ? zones.Count
-                : zones.Count(z => !Services.ZoneRegistryService.IsMicroRoom(z));
-            GUILayout.Label(Loc.T("editor.rooms_walls_count", visibleRoomsCount, mappedWalls));
+            GUILayout.Label(Loc.T("editor.rooms_walls_count", _vmVisibleRoomsCount, mappedWalls));
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
@@ -826,7 +998,7 @@ namespace ParaEstate.UI
             if (GUILayout.Button(Loc.T("editor.btn_refresh_zones"), GUILayout.Height(26f)))
             {
                 Plugin.ZoneRegistry.RefreshLot(_activeLotGuid);
-                _floorHighlightDirty = true;
+                MarkViewModelDirty();
                 _statusMessage = Loc.T("editor.status_refreshed_zones");
             }
             if (GUILayout.Button(Loc.T("preset.btn_export"), GUILayout.Height(26f)))
@@ -875,24 +1047,14 @@ namespace ParaEstate.UI
 
         private void DrawLotHeader()
         {
-            var editableLots = Plugin.ZoneRegistry.GetLoadedEditableLots();
-            string lotTitle = _activeLotGuid == 0 ? Loc.T("editor.lot_none") : Loc.T("editor.lot_fallback_title", _activeLotGuid);
-
-            ulong liveAssetGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(_activeLotGuid);
-            var lotAsset = LotManager.Instance?.GetLotByGUID(liveAssetGuid != 0 ? liveAssetGuid : _activeLotGuid)
-                ?? LotManager.Instance?.GetLotByGUID(_activeLotGuid);
-            if (lotAsset != null)
-            {
-                string addr = lotAsset.GetAddress();
-                if (!string.IsNullOrEmpty(addr))
-                    lotTitle = $"{addr} ({_activeLotGuid})";
-            }
+            var editableLots = _vmEditableLots;
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label(Loc.T("editor.active_lot", lotTitle), GUILayout.ExpandWidth(true));
+            GUILayout.Label(Loc.T("editor.active_lot", _vmLotTitle), GUILayout.ExpandWidth(true));
             if (GUILayout.Button(Loc.T("editor.btn_detect"), GUILayout.Width(60f)))
             {
                 DetectOrRefreshActiveLot();
+                MarkViewModelDirty();
             }
             if (editableLots.Count > 1 && GUILayout.Button(Loc.T("editor.btn_next"), GUILayout.Width(50f)))
             {
@@ -901,19 +1063,15 @@ namespace ParaEstate.UI
                 _activeLotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(editableLots[nextIdx].GUID);
                 Plugin.ZoneRegistry.RefreshLot(_activeLotGuid);
                 SyncSelectedUnit();
+                MarkViewModelDirty();
             }
             GUILayout.EndHorizontal();
 
             if (_activeLotGuid != 0)
             {
-                var companies = Plugin.LotIntegrity.GetLotCompanySummary(_activeLotGuid);
-                if (companies.Count > 0)
+                if (!string.IsNullOrEmpty(_vmCompanySummary))
                 {
-                    string summaryText = string.Join(", ", companies.Select(c =>
-                        c.IsRabbitHole
-                            ? Loc.T("integrity.company_rabbithole_tag", c.DisplayName, c.EmployeeCount)
-                            : Loc.T("integrity.company_open_tag", c.DisplayName, c.EmployeeCount)));
-                    GUILayout.Label(Loc.T("integrity.lot_companies_line", summaryText));
+                    GUILayout.Label(_vmCompanySummary);
                 }
 
                 GUILayout.BeginHorizontal();
@@ -1103,44 +1261,17 @@ namespace ParaEstate.UI
                 {
                     var unit = lotData.Units[i];
                     bool isSelected = unit.UnitId == _selectedUnitId;
-                    float area = Plugin.ZoneRegistry.CalculateUnitSurfaceArea(_activeLotGuid, unit);
-                    int value = Plugin.ZoneRegistry.CalculateUnitEstimatedValue(_activeLotGuid, unit);
 
                     GUILayout.BeginHorizontal();
                     GUI.backgroundColor = isSelected ? GetUnitColor(lotData, unit) : Color.white;
-                    string ownerTag;
-                    if (unit.Category == UnitCategory.Common)
-                    {
-                        ownerTag = string.Empty;
-                    }
-                    else if (unit.Occupancy == OccupancyStatus.Rented && unit.Lease != null && unit.Lease.TenantHouseholdGuid != 0)
-                    {
-                        ownerTag = Loc.T("editor.unit_tag_rented", Plugin.Ownership.GetHouseholdDisplayName(unit.Lease.TenantHouseholdGuid)).Trim();
-                    }
-                    else if (unit.Occupancy == OccupancyStatus.ForRent && unit.Lease != null)
-                    {
-                        ownerTag = Loc.T("editor.unit_tag_for_rent", unit.Lease.RentPerPeriod, unit.Lease.PeriodDays).Trim();
-                    }
-                    else if (unit.Category == UnitCategory.Commercial && unit.OwnerHouseholdGuid == 0 && unit.Occupancy == OccupancyStatus.Unassigned)
-                    {
-                        ownerTag = Loc.T("editor.unit_tag_town_business").Trim();
-                    }
-                    else
-                    {
-                        ownerTag = Plugin.Ownership.GetHouseholdDisplayName(unit.OwnerHouseholdGuid);
-                    }
-                    int unitRoomCount = _showMicroRooms
-                        ? unit.ZoneInstanceIds.Count
-                        : Plugin.ZoneRegistry.CountSignificantUnitRooms(_activeLotGuid, unit);
-
-                    string line1 = $"<b>{unit.DisplayName}</b>  [{FormatCategoryBadge(unit)}]";
-                    string stats = $"{Loc.T("lot_info.rooms_short", unitRoomCount)}  •  {area:0.#}m²  •  ${value}";
-                    string line2 = string.IsNullOrEmpty(ownerTag) ? stats : $"{ownerTag}  •  {stats}";
-                    string label = $"{line1}\n{line2}";
+                    string label = _vmUnitButtonLabels.TryGetValue(unit.UnitId, out var cachedLabel)
+                        ? cachedLabel
+                        : $"<b>{unit.DisplayName}</b>  [{FormatCategoryBadge(unit)}]";
 
                     if (GUILayout.Button(label, _unitButtonStyle!, GUILayout.ExpandWidth(true), GUILayout.Height(38f)))
                     {
                         SelectUnit(unit);
+                        MarkViewModelDirty();
                     }
                     GUI.backgroundColor = Color.white;
 
@@ -1148,7 +1279,7 @@ namespace ParaEstate.UI
                     {
                         lotData.Units.RemoveAt(i);
                         SyncSelectedUnit();
-                        _floorHighlightDirty = true;
+                        MarkViewModelDirty();
                         _statusMessage = Loc.T("editor.status_unit_deleted", unit.DisplayName);
                         GUILayout.EndHorizontal();
                         break;

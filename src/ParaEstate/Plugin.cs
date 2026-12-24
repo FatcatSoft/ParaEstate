@@ -1,5 +1,6 @@
 using System;
 using BepInEx;
+using BepInEx.Bootstrap;
 using BepInEx.Logging;
 using HarmonyLib;
 using ParaEstate.Core;
@@ -15,7 +16,7 @@ namespace ParaEstate
     {
         public const string PluginGuid = "com.paraestate.mod";
         public const string PluginName = "ParaEstate";
-        public const string PluginVersion = "0.1.5";
+        public const string PluginVersion = "0.1.6";
         public const string GitHubOwner = "FatcatSoft";
         public const string GitHubRepo = "ParaEstate";
         /// <summary>
@@ -101,6 +102,47 @@ namespace ParaEstate
                 ? $"press {Settings.DebugEditorHotkey.Value} for Debug/Sandbox Unit Editor"
                 : "Debug/Sandbox Unit Editor disabled in config";
             Log.LogInfo($"{PluginName} v{PluginVersion} ready! Native UI active ({debugHint}).");
+        }
+
+        private void Start()
+        {
+            if (Settings == null || !Settings.Enabled.Value)
+                return;
+
+            LogThirdPartyDoorModCompatibility();
+        }
+
+        private static void LogThirdPartyDoorModCompatibility()
+        {
+            const string lockableDoorsGuid = "com.Zeliktric.Paralives.LockableDoors";
+            const string privateDoorsGuid = "sophie.paralives.privaterooms";
+
+            bool hasLockableDoors = Chainloader.PluginInfos.TryGetValue(lockableDoorsGuid, out var lockableInfo);
+            bool hasPrivateDoors = Chainloader.PluginInfos.TryGetValue(privateDoorsGuid, out var privateInfo);
+
+            if (hasLockableDoors && hasPrivateDoors)
+            {
+                Log.LogWarning(
+                    $"[Compatibility] Both Lockable Doors (v{lockableInfo?.Metadata?.Version}) and Private Doors " +
+                    $"(v{privateInfo?.Metadata?.Version}) are installed alongside ParaEstate. Running two door-locking " +
+                    "mods simultaneously can cause conflicting pathfinding and door menu behavior; keep at most one.");
+                return;
+            }
+
+            if (hasLockableDoors)
+            {
+                Log.LogInfo(
+                    $"[Compatibility] Detected Lockable Doors (v{lockableInfo?.Metadata?.Version}). " +
+                    "ParaEstate pathfinding priority guards are active; avoid using 'Lock Except Household' on shared " +
+                    "multi-property entrance doors so tenants and invited visitors are not blocked.");
+            }
+            else if (hasPrivateDoors)
+            {
+                Log.LogWarning(
+                    $"[Compatibility] Detected Private Doors (v{privateInfo?.Metadata?.Version}). " +
+                    "Note that Private Doors stores rules globally in door_access.txt (shared across saves) and cancels " +
+                    "character interactions at doors, which can override ParaEstate access if a door has a manual rule.");
+            }
         }
 
         private void OnDestroy()

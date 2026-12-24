@@ -828,7 +828,11 @@ namespace ParaEstate.Services
                         continue;
 
                     for (int it = 0; it < plat.ItemsOnThis.Count; it++)
-                        InspectItem(plat.ItemsOnThis[it]);
+                    {
+                        var platItem = plat.ItemsOnThis[it];
+                        if (platItem != null && !platItem.IsCeilingItem)
+                            InspectItem(platItem);
+                    }
                 }
             }
 
@@ -845,7 +849,10 @@ namespace ParaEstate.Services
                     if (item == null || visitedIds.Contains(item.InstanceID))
                         continue;
 
-                    int? floorZoneId = item.FloorPlacedOn?.WallZone?.InstanceID;
+                    var itemFloorPlat = item.FloorPlacedOn;
+                    int? floorZoneId = itemFloorPlat != null && (!item.IsCeilingItem || itemFloorPlat.IsCeiling)
+                        ? itemFloorPlat.WallZone?.InstanceID
+                        : null;
                     if (floorZoneId.HasValue)
                     {
                         if (zoneSet.Contains(floorZoneId.Value))
@@ -853,8 +860,11 @@ namespace ParaEstate.Services
                         continue;
                     }
 
-                    // Wall-mounted or free-placed item: check if its world position lies inside one of the unit's zones.
-                    if (TryFindZoneAtWorldPosition(item.transform.position, out ulong foundLot, out var foundZone, canonical) &&
+                    // Wall-mounted, ceiling-mounted, or free-placed item: check if its world position lies inside one of the unit's zones.
+                    Vector3 itemProbePos = item.IsCeilingItem
+                        ? item.transform.position - Vector3.up * 1.0f
+                        : item.transform.position;
+                    if (TryFindZoneAtWorldPosition(itemProbePos, out ulong foundLot, out var foundZone, canonical) &&
                         foundLot == canonical &&
                         foundZone != null &&
                         zoneSet.Contains(foundZone.InstanceID))
@@ -870,102 +880,129 @@ namespace ParaEstate.Services
             return report;
         }
 
+        private readonly struct CachedCatalogueAmenity
+        {
+            public readonly bool HasShowerOrTub;
+            public readonly bool HasToilet;
+            public readonly bool HasSink;
+            public readonly bool HasKitchen;
+            public readonly bool IsBed;
+            public readonly int BedCapacity;
+
+            public CachedCatalogueAmenity(
+                bool hasShowerOrTub,
+                bool hasToilet,
+                bool hasSink,
+                bool hasKitchen,
+                bool isBed,
+                int bedCapacity)
+            {
+                HasShowerOrTub = hasShowerOrTub;
+                HasToilet = hasToilet;
+                HasSink = hasSink;
+                HasKitchen = hasKitchen;
+                IsBed = isBed;
+                BedCapacity = bedCapacity;
+            }
+        }
+
+        private static readonly Dictionary<ulong, CachedCatalogueAmenity> CatalogueAmenityCache = new();
+
         private static void ClassifyCatalogueItem(
             Setting.CatalogueItem catItem,
             Setting.BuildModeCatalogTags catalogTags,
             UnitAmenitiesReport report)
         {
-            // Gather lowercase tokens from DisplayName + all direct and parent catalog tag DisplayNames.
-            var tokens = new List<string>(8);
-            if (!string.IsNullOrEmpty(catItem.DisplayName))
-                tokens.Add(catItem.DisplayName.ToLowerInvariant());
-
-            bool matchesBedroomTag = false;
-            if (catItem.Tag != null && catItem.Tag.Length > 0)
+            ulong itemGuid = catItem.GUID;
+            if (itemGuid == 0 || !CatalogueAmenityCache.TryGetValue(itemGuid, out var cached))
             {
-                if (catalogTags.BedroomTags != null && catalogTags.BedroomTags.Length > 0 &&
-                    catalogTags.CompareTagsToTags(catalogTags.BedroomTags, catItem.Tag))
+                // Gather lowercase tokens from DisplayName + all direct and parent catalog tag DisplayNames.
+                var tokens = new List<string>(8);
+                if (!string.IsNullOrEmpty(catItem.DisplayName))
+                    tokens.Add(catItem.DisplayName.ToLowerInvariant());
+
+                bool matchesBedroomTag = false;
+                if (catItem.Tag != null && catItem.Tag.Length > 0)
                 {
-                    matchesBedroomTag = true;
-                }
-
-                for (int i = 0; i < catItem.Tag.Length; i++)
-                {
-                    ulong tagGuid = catItem.Tag[i].GUID;
-                    if (tagGuid == 0)
-                        continue;
-
-                    var tagObj = catalogTags.GetTagByGUID(tagGuid);
-                    if (tagObj != null && !string.IsNullOrEmpty(tagObj.DisplayName))
-                        tokens.Add(tagObj.DisplayName.ToLowerInvariant());
-
-                    var parents = catalogTags.GetParentTags(tagGuid);
-                    if (parents != null)
+                    if (catalogTags.BedroomTags != null && catalogTags.BedroomTags.Length > 0 &&
+                        catalogTags.CompareTagsToTags(catalogTags.BedroomTags, catItem.Tag))
                     {
-                        for (int p = 0; p < parents.Count; p++)
+                        matchesBedroomTag = true;
+                    }
+
+                    for (int i = 0; i < catItem.Tag.Length; i++)
+                    {
+                        ulong tagGuid = catItem.Tag[i].GUID;
+                        if (tagGuid == 0)
+                            continue;
+
+                        var tagObj = catalogTags.GetTagByGUID(tagGuid);
+                        if (tagObj != null && !string.IsNullOrEmpty(tagObj.DisplayName))
+                            tokens.Add(tagObj.DisplayName.ToLowerInvariant());
+
+                        var parents = catalogTags.GetParentTags(tagGuid);
+                        if (parents != null)
                         {
-                            var parentTag = catalogTags.GetTagByGUID(parents[p]);
-                            if (parentTag != null && !string.IsNullOrEmpty(parentTag.DisplayName))
-                                tokens.Add(parentTag.DisplayName.ToLowerInvariant());
+                            for (int p = 0; p < parents.Count; p++)
+                            {
+                                var parentTag = catalogTags.GetTagByGUID(parents[p]);
+                                if (parentTag != null && !string.IsNullOrEmpty(parentTag.DisplayName))
+                                    tokens.Add(parentTag.DisplayName.ToLowerInvariant());
+                            }
                         }
                     }
                 }
-            }
 
-            bool AnyContains(params string[] needles)
-            {
-                for (int i = 0; i < tokens.Count; i++)
+                bool AnyContains(params string[] needles)
                 {
-                    string t = tokens[i];
-                    for (int n = 0; n < needles.Length; n++)
+                    for (int i = 0; i < tokens.Count; i++)
                     {
-                        if (t.Contains(needles[n]))
-                            return true;
+                        string t = tokens[i];
+                        for (int n = 0; n < needles.Length; n++)
+                        {
+                            if (t.Contains(needles[n]))
+                                return true;
+                        }
                     }
+                    return false;
                 }
-                return false;
+
+                bool hasShowerOrTub =
+                    AnyContains("shower", "bathtub", "bath_tub", "doccia", "vasca") &&
+                    !AnyContains("hot_tub", "hottub", "jacuzzi");
+
+                bool hasToilet = AnyContains("toilet", "wc", "latrine", "commode", "water");
+
+                bool hasSink = AnyContains("sink", "washbasin", "basin", "lavatory", "lavandino", "lavabo");
+
+                // Avoid matching generic kitchen decor/chairs/tables by requiring an appliance keyword.
+                bool hasKitchen = AnyContains("stove", "oven", "cooktop", "range", "kitchenette", "burner", "hob", "cooker", "microwave", "fornelli", "forno");
+
+                bool isBed = matchesBedroomTag ||
+                             (AnyContains("bed", "letto", "bunk", "crib", "futon") &&
+                              !AnyContains("flower", "garden", "pet", "dog", "cat", "bedside", "nightstand", "lamp", "rug", "pillow", "decor", "table", "curtain", "frame"));
+
+                int bedCapacity = 0;
+                if (isBed)
+                {
+                    bool isDouble = AnyContains("double", "queen", "king", "bunk", "matrimonial", "two", "2_");
+                    bedCapacity = isDouble ? 2 : 1;
+                }
+
+                cached = new CachedCatalogueAmenity(hasShowerOrTub, hasToilet, hasSink, hasKitchen, isBed, bedCapacity);
+                if (itemGuid != 0)
+                    CatalogueAmenityCache[itemGuid] = cached;
             }
 
-            // Shower or Bathtub
-            if (!report.HasShowerOrTub &&
-                AnyContains("shower", "bathtub", "bath_tub", "doccia", "vasca") &&
-                !AnyContains("hot_tub", "hottub", "jacuzzi"))
-            {
-                report.HasShowerOrTub = true;
-            }
-
-            // Toilet
-            if (!report.HasToilet && AnyContains("toilet", "wc", "latrine", "commode", "water"))
-            {
-                report.HasToilet = true;
-            }
-
-            // Sink
-            if (!report.HasSink && AnyContains("sink", "washbasin", "basin", "lavatory", "lavandino", "lavabo"))
-            {
-                report.HasSink = true;
-            }
-
-            // Kitchen / Cooking appliance (stove, oven, cooktop, range, kitchenette, microwave)
-            if (!report.HasKitchen &&
-                AnyContains("stove", "oven", "cooktop", "range", "kitchenette", "burner", "hob", "cooker", "microwave", "fornelli", "forno", "cucina"))
-            {
-                // Avoid matching generic kitchen decor/chairs/tables by requiring an appliance keyword unless DisplayName is specifically cooking.
-                if (AnyContains("stove", "oven", "cooktop", "range", "kitchenette", "burner", "hob", "cooker", "microwave", "fornelli", "forno"))
-                    report.HasKitchen = true;
-            }
-
-            // Bed & sleeping capacity
-            bool isBed = matchesBedroomTag ||
-                         (AnyContains("bed", "letto", "bunk", "crib", "futon") &&
-                          !AnyContains("flower", "garden", "pet", "dog", "cat", "bedside", "nightstand", "lamp", "rug", "pillow", "decor", "table", "curtain", "frame"));
-
-            if (isBed)
+            if (cached.HasShowerOrTub) report.HasShowerOrTub = true;
+            if (cached.HasToilet) report.HasToilet = true;
+            if (cached.HasSink) report.HasSink = true;
+            if (cached.HasKitchen) report.HasKitchen = true;
+            if (cached.IsBed)
             {
                 report.HasBed = true;
                 report.TotalBeds++;
-                bool isDouble = AnyContains("double", "queen", "king", "bunk", "matrimonial", "two", "2_");
-                report.BedCapacity += isDouble ? 2 : 1;
+                report.BedCapacity += cached.BedCapacity;
             }
         }
 
@@ -1157,7 +1194,11 @@ namespace ParaEstate.Services
                             continue;
 
                         for (int it = 0; it < plat.ItemsOnThis.Count; it++)
-                            InspectItemTree(plat.ItemsOnThis[it]);
+                        {
+                            var platItem = plat.ItemsOnThis[it];
+                            if (platItem != null && !platItem.IsCeilingItem)
+                                InspectItemTree(platItem);
+                        }
                     }
                 }
 
@@ -1270,7 +1311,7 @@ namespace ParaEstate.Services
 
                     foreach (var item in platform.ItemsOnThis)
                     {
-                        if (item != null)
+                        if (item != null && !item.IsCeilingItem)
                             total += GetItemPriceSafe(item);
                     }
                 }

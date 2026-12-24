@@ -42,6 +42,19 @@ namespace ParaEstate.Models
     }
 
     /// <summary>
+    /// Serializable snapshot of an active temporary guest pass so visits survive save/load.
+    /// </summary>
+    public class PersistedGuestPass
+    {
+        public ulong LotGuid { get; set; }
+        public string UnitId { get; set; } = string.Empty;
+        public ulong CharacterGuid { get; set; }
+        public double GrantedAtGameMinutes { get; set; }
+        public double LeftAtGameMinutes { get; set; } = -1.0;
+        public bool HasArrived { get; set; }
+    }
+
+    /// <summary>
     /// Root state serialized as sidecar JSON for a single saved game.
     /// </summary>
     public class SaveMultiPropertyState
@@ -51,6 +64,7 @@ namespace ParaEstate.Models
         public ulong SavedGameGuid { get; set; }
         public Dictionary<ulong, LotMultiPropertyData> Lots { get; set; } = new();
         public Dictionary<ulong, PrimaryHomeRef> PrimaryHomes { get; set; } = new();
+        public List<PersistedGuestPass> ActiveGuestPasses { get; set; } = new();
     }
 
     /// <summary>

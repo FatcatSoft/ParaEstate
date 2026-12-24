@@ -22,9 +22,6 @@ namespace ParaEstate.Patches
             OverrideDefaultNotificationAudio = false
         };
 
-        private static readonly FieldInfo? NotificationItemDataField =
-            AccessTools.Field(typeof(UINotificationItem), "_notificationData");
-
         internal static bool OnGetNotificationByGuidPrefix(ulong notificationGUID, ref Setting.Notification? __result)
         {
             if (notificationGUID == ModSideNotificationGuid)
@@ -50,22 +47,21 @@ namespace ParaEstate.Patches
             __instance.LabelNotificationText.ForceTextOverride(notificationToStartDisplaying.CustomString);
         }
 
-        internal static void OnUINotificationItemUpdatePostfix(UINotificationItem __instance)
+        internal static void OnUINotificationItemUpdatePostfix(UINotificationItem __instance, NotificationData? ____notificationData)
         {
-            if (__instance == null || __instance.LabelNotificationText == null)
-                return;
-
-            if (NotificationItemDataField?.GetValue(__instance) is not NotificationData data ||
-                data.NotificationGUID != ModSideNotificationGuid ||
-                string.IsNullOrEmpty(data.CustomString))
+            if (__instance == null ||
+                __instance.LabelNotificationText == null ||
+                ____notificationData == null ||
+                ____notificationData.NotificationGUID != ModSideNotificationGuid ||
+                string.IsNullOrEmpty(____notificationData.CustomString))
             {
                 return;
             }
 
             var tmp = __instance.LabelNotificationText.Text;
-            if (tmp == null || tmp.text != data.CustomString)
+            if (tmp == null || tmp.text != ____notificationData.CustomString)
             {
-                __instance.LabelNotificationText.ForceTextOverride(data.CustomString);
+                __instance.LabelNotificationText.ForceTextOverride(____notificationData.CustomString);
             }
         }
         internal static void OnIsPointerOverUI(Vector2 cursorPosition, ref bool __result)

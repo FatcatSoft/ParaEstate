@@ -597,8 +597,8 @@ namespace ParaEstate.Services
         {
             try
             {
-                if (ItemPriceField != null && ItemPriceField.GetValue(item) is int price)
-                    return Mathf.Max(0, price);
+                if (ItemPriceFieldRef != null)
+                    return Mathf.Max(0, ItemPriceFieldRef(item));
             }
             catch (Exception ex)
             {

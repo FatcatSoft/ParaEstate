@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using HarmonyLib;
@@ -48,6 +49,14 @@ namespace ParaEstate.Services
         private string? _latestTargetGameVersion;
         private string? _errorMessage;
         private string? _resolvedGameVersion;
+        private float _nextVersionDetectTime;
+        private int _versionDetectMisses;
+        private bool _loggedResolvedVersion;
+        private bool _loggedUnrecognizedVersion;
+
+        private string? _pendingLogMessage;
+        private bool _pendingLogIsWarning;
+        private Exception? _pendingVerboseException;
 
         public string CurrentGameVersion
         {
@@ -56,14 +65,76 @@ namespace ParaEstate.Services
                 if (!string.IsNullOrEmpty(_resolvedGameVersion))
                     return _resolvedGameVersion!;
 
+                // Cache version-detection misses with a cooldown so repeated UI refreshes never spam
+                // reflection or FindObjectsByType<TMP_Text>() multiple times per second.
+                float now = Time.unscaledTime;
+                if (_versionDetectMisses > 0 && now < _nextVersionDetectTime)
+                    return string.Empty;
+
                 string? detected = TryDetectParalivesVersion();
                 if (!string.IsNullOrEmpty(detected))
                 {
                     _resolvedGameVersion = detected;
+                    if (!_loggedResolvedVersion)
+                    {
+                        _loggedResolvedVersion = true;
+                        string target = string.IsNullOrWhiteSpace(Plugin.TargetGameVersion)
+                            ? "unpinned"
+                            : Plugin.TargetGameVersion;
+                        Plugin.Log?.LogInfo($"[Compatibility] Paralives version: '{detected}' (mod target: '{target}').");
+                    }
                     return detected!;
                 }
 
-                return Application.version ?? string.Empty;
+                _versionDetectMisses++;
+                _nextVersionDetectTime = now + (_versionDetectMisses >= 5 ? 10.0f : 2.0f);
+                if (_versionDetectMisses == 5 && !_loggedUnrecognizedVersion)
+                {
+                    _loggedUnrecognizedVersion = true;
+                    string target = string.IsNullOrWhiteSpace(Plugin.TargetGameVersion)
+                        ? "unpinned"
+                        : Plugin.TargetGameVersion;
+                    Plugin.Log?.LogWarning($"[Compatibility] Paralives version: unrecognized (mod target: '{target}').");
+                }
+
+                return string.Empty;
+            }
+        }
+
+        /// <summary>
+        /// Emits any deferred log messages produced by the background GitHub release check
+        /// strictly on the Unity main thread (avoiding off-thread BepInEx config/logger access).
+        /// </summary>
+        public void FlushPendingLogsOnMainThread()
+        {
+            string? msg;
+            bool isWarning;
+            Exception? verboseEx;
+
+            lock (_lock)
+            {
+                if (_pendingLogMessage == null && _pendingVerboseException == null)
+                    return;
+
+                msg = _pendingLogMessage;
+                isWarning = _pendingLogIsWarning;
+                verboseEx = _pendingVerboseException;
+                _pendingLogMessage = null;
+                _pendingLogIsWarning = false;
+                _pendingVerboseException = null;
+            }
+
+            if (msg != null)
+            {
+                if (isWarning)
+                    Plugin.Log?.LogWarning(msg);
+                else
+                    Plugin.Log?.LogInfo(msg);
+            }
+
+            if (verboseEx != null)
+            {
+                Plugin.LogVerbose("UpdateCheckerService", verboseEx);
             }
         }
 
@@ -115,10 +186,6 @@ namespace ParaEstate.Services
 
         public void StartCheckIfEnabled()
         {
-            Plugin.Log?.LogInfo(
-                $"[Compatibility] Paralives version: '{CurrentGameVersion}' " +
-                $"(mod target: '{(string.IsNullOrWhiteSpace(Plugin.TargetGameVersion) ? "unpinned" : Plugin.TargetGameVersion)}').");
-
             if (Plugin.Settings?.CheckForUpdates?.Value != true)
             {
                 lock (_lock) _status = UpdateCheckStatus.Disabled;
@@ -153,8 +220,9 @@ namespace ParaEstate.Services
                     {
                         _status = UpdateCheckStatus.NoReleasesYet;
                         _releaseUrl = ReleasesPageUrl;
+                        _pendingLogMessage = "[Updates] No published GitHub releases found yet.";
+                        _pendingLogIsWarning = false;
                     }
-                    Plugin.Log?.LogInfo("[Updates] No published GitHub releases found yet.");
                     return;
                 }
 
@@ -164,8 +232,9 @@ namespace ParaEstate.Services
                     {
                         _status = UpdateCheckStatus.Error;
                         _errorMessage = $"HTTP {(int)response.StatusCode}";
+                        _pendingLogMessage = $"[Updates] GitHub release check returned HTTP {(int)response.StatusCode}.";
+                        _pendingLogIsWarning = true;
                     }
-                    Plugin.Log?.LogWarning($"[Updates] GitHub release check returned HTTP {(int)response.StatusCode}.");
                     return;
                 }
 
@@ -182,6 +251,9 @@ namespace ParaEstate.Services
                 string? parsedTargetGame = TryParseTargetGameVersion(body);
 
                 bool isNewer = IsVersionNewer(Plugin.PluginVersion, normalizedTag);
+                string logLine = isNewer
+                    ? $"[Updates] A newer version of {Plugin.PluginName} is available: v{normalizedTag} (installed: v{Plugin.PluginVersion}) — {htmlUrl}"
+                    : $"[Updates] {Plugin.PluginName} v{Plugin.PluginVersion} is up to date (latest: v{normalizedTag}).";
 
                 lock (_lock)
                 {
@@ -189,18 +261,8 @@ namespace ParaEstate.Services
                     _releaseUrl = htmlUrl;
                     _latestTargetGameVersion = parsedTargetGame;
                     _status = isNewer ? UpdateCheckStatus.UpdateAvailable : UpdateCheckStatus.UpToDate;
-                }
-
-                if (isNewer)
-                {
-                    Plugin.Log?.LogInfo(
-                        $"[Updates] A newer version of {Plugin.PluginName} is available: v{normalizedTag} " +
-                        $"(installed: v{Plugin.PluginVersion}) — {htmlUrl}");
-                }
-                else
-                {
-                    Plugin.Log?.LogInfo(
-                        $"[Updates] {Plugin.PluginName} v{Plugin.PluginVersion} is up to date (latest: v{normalizedTag}).");
+                    _pendingLogMessage = logLine;
+                    _pendingLogIsWarning = false;
                 }
             }
             catch (Exception ex)
@@ -209,8 +271,8 @@ namespace ParaEstate.Services
                 {
                     _status = UpdateCheckStatus.Error;
                     _errorMessage = ex.GetType().Name;
+                    _pendingVerboseException = ex;
                 }
-                Plugin.LogVerbose("UpdateCheckerService", ex);
             }
         }
 
@@ -331,12 +393,14 @@ namespace ParaEstate.Services
 
         private static string? TryReadStaticVersionMember(Type type, string memberName)
         {
-            var prop = AccessTools.Property(type, memberName);
-            if (prop != null && prop.GetGetMethod(true)?.IsStatic == true)
+            const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            var prop = type.GetProperty(memberName, staticFlags);
+            if (prop != null && prop.GetGetMethod(true) != null)
                 return prop.GetValue(null)?.ToString()?.Trim();
 
-            var method = AccessTools.Method(type, memberName);
-            if (method != null && method.IsStatic && method.GetParameters().Length == 0)
+            var method = type.GetMethod(memberName, staticFlags, null, Type.EmptyTypes, null);
+            if (method != null)
                 return method.Invoke(null, null)?.ToString()?.Trim();
 
             return null;

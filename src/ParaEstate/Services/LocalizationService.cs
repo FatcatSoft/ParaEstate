@@ -21,6 +21,7 @@ namespace ParaEstate.Services
 
         private string _activeLocale = DefaultLocale;
         private string? _lastObservedGameLocale;
+        private float _nextLocaleSyncTime;
         private bool _initialized;
 
         public string ActiveLocale => _activeLocale;
@@ -121,6 +122,12 @@ namespace ParaEstate.Services
         /// </summary>
         private void SyncWithGameLocale(bool forceReload)
         {
+            float now = UnityEngine.Time.unscaledTime;
+            if (!forceReload && now < _nextLocaleSyncTime)
+                return;
+
+            _nextLocaleSyncTime = now + 1.0f;
+
             string gameLocale = DetectGameLocale();
             if (!forceReload && string.Equals(gameLocale, _lastObservedGameLocale, StringComparison.OrdinalIgnoreCase))
                 return;

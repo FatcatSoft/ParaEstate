@@ -120,11 +120,15 @@ namespace ParaEstate.Services
         private readonly Dictionary<int, Light> _suppressedLights = new();
         private readonly Dictionary<int, MeshRenderer> _suppressedSunbeams = new();
         private readonly Dictionary<ulong, CharacterVisual> _hiddenCharacters = new();
+        private static readonly HashSet<ulong> HiddenCharacterGuids = new();
         private readonly Dictionary<int, (ItemObjectRoot Item, bool OriginalAlwaysVisible)> _trackedEntryDoors = new();
         private static readonly HashSet<int> AlwaysVisibleEntryDoorIds = new();
 
         public static bool IsTrackedEntryDoor(int itemInstanceId) =>
             AlwaysVisibleEntryDoorIds.Contains(itemInstanceId);
+
+        public static bool IsCharacterHidden(ulong charGuid) =>
+            charGuid != 0 && HiddenCharacterGuids.Contains(charGuid);
 
         // Reusable scratch buffers to avoid GC allocations.
         private readonly MaterialPropertyBlock _scratchMpb = new();
@@ -233,6 +237,7 @@ namespace ParaEstate.Services
             }
             _suppressedSunbeams.Clear();
 
+            HiddenCharacterGuids.Clear();
             foreach (var kvp in _hiddenCharacters)
             {
                 if (kvp.Value != null)
@@ -307,6 +312,11 @@ namespace ParaEstate.Services
             if (_zones.Count > 0 || _renderers.Count > 0 || _hiddenCharacters.Count > 0 ||
                 _suppressedLights.Count > 0 || _suppressedSunbeams.Count > 0)
             {
+                if (_darkenedLots.Count > 0 || _hiddenCharacters.Count > 0)
+                {
+                    ReconcileHiddenCharacters(activeHh);
+                }
+
                 bool layerChanged = DidAnyDarkenedLotLayerChange(player);
                 if (_hasActiveFades || layerChanged || Time.unscaledTime >= _nextSteadyEnforceTime)
                 {
@@ -772,7 +782,18 @@ namespace ParaEstate.Services
                         if (plat.ItemsOnThis != null)
                         {
                             for (int k = 0; k < plat.ItemsOnThis.Count; k++)
-                                CollectItemRecursive(plat.ItemsOnThis[k], zoneId, suppressLightsHere, depth: 0);
+                            {
+                                var platItem = plat.ItemsOnThis[k];
+                                if (platItem == null)
+                                    continue;
+
+                                // Ceiling items attached to the underside of a floor platform belong to the room
+                                // BELOW, not to this floor's zone (handled via spatial probe in 1c/1d).
+                                if (!plat.IsCeiling && platItem.IsCeilingItem)
+                                    continue;
+
+                                CollectItemRecursive(platItem, zoneId, suppressLightsHere, depth: 0);
+                            }
                         }
                     }
                 }
@@ -906,7 +927,10 @@ namespace ParaEstate.Services
                     if (item == null || !item.IsCeilingItem || item.IsImpostorForLot != 0)
                         continue;
 
-                    if (item.LotPlacedOnGUID == 0 || !_darkenedLots.Contains(item.LotPlacedOnGUID))
+                    ulong itemLot = item.LotPlacedOnGUID != 0
+                        ? item.LotPlacedOnGUID
+                        : (item.FloorPlacedOn?.WallZone != null ? item.FloorPlacedOn.WallZone.LotPlacedOnGUID : 0);
+                    if (itemLot == 0 || !_darkenedLots.Contains(itemLot))
                         continue;
 
                     Vector3 probePos = item.transform.position - Vector3.up * 1.0f;
@@ -1106,62 +1130,7 @@ namespace ParaEstate.Services
                 _suppressedSunbeams.Remove(_staleIntKeys[i]);
 
             // 4. Reconcile loaded NPC visuals inside darkened zones (fast 2D check, zero raycasts!).
-            var charMgr = CharacterManager.Instance;
-            var loadedVisuals = charMgr?.LoadedCharacterVisuals;
-            ulong activeHh = HouseholdManager.Instance?.CurrentHouseholdGUID ?? 0;
-
-            if (charMgr != null && loadedVisuals != null && _darkenedLots.Count > 0)
-            {
-                foreach (var kvp in loadedVisuals)
-                {
-                    ulong charGuid = kvp.Key;
-                    var visual = kvp.Value;
-                    if (visual == null)
-                        continue;
-
-                    var ch = charMgr.GetCharacterByGUID(charGuid);
-                    if (ch?.Data == null || ch.Data.IsDeadOrTakenAway)
-                        continue;
-
-                    if (activeHh != 0 && AccessControlService.GetCharacterHouseholdGuid(ch) == activeHh)
-                        continue;
-
-                    DarkenedZoneState? zState = null;
-                    var charZone = ch.Data.OnZoneWallObject;
-                    if (charZone != null)
-                    {
-                        _zones.TryGetValue(charZone.InstanceID, out zState);
-                    }
-                    else
-                    {
-                        TryFindDarkenedZoneFast2D(ch.Data.Position, out zState);
-                    }
-
-                    if (zState != null && zState.TargetDarkness > 0.5f && zState.CurrentDarkness >= 0.45f)
-                    {
-                        _activeHiddenCharIds.Add(charGuid);
-                        _hiddenCharacters[charGuid] = visual;
-                        if (visual.IsVisible)
-                            visual.SetVisibility(false);
-                    }
-                }
-            }
-
-            _staleUlongKeys.Clear();
-            foreach (var kvp in _hiddenCharacters)
-            {
-                if (!_activeHiddenCharIds.Contains(kvp.Key))
-                {
-                    if (kvp.Value != null)
-                    {
-                        kvp.Value.SetVisibility(true);
-                        kvp.Value.IsVisibilityDirty = true;
-                    }
-                    _staleUlongKeys.Add(kvp.Key);
-                }
-            }
-            for (int i = 0; i < _staleUlongKeys.Count; i++)
-                _hiddenCharacters.Remove(_staleUlongKeys[i]);
+            ReconcileHiddenCharacters(HouseholdManager.Instance?.CurrentHouseholdGUID ?? 0);
 
             // 5. Sweep renderers no longer belonging to any darkened zone.
             _staleIntKeys.Clear();
@@ -1396,8 +1365,13 @@ namespace ParaEstate.Services
             if (item == null || _zones.Count == 0)
                 return false;
 
-            // 1. Direct floor/ceiling platform link (works for ceiling lamps and floor lamps).
-            var floorZone = item.FloorPlacedOn?.WallZone;
+            // 1. Direct floor/ceiling platform link.
+            // For ceiling lamps, only trust FloorPlacedOn when it is an actual ceiling platform (IsCeiling);
+            // when mounted on the underside of the floor above (!IsCeiling), fall through to the spatial probe below.
+            var floorPlat = item.FloorPlacedOn;
+            var floorZone = floorPlat != null && (!item.IsCeilingItem || floorPlat.IsCeiling)
+                ? floorPlat.WallZone
+                : null;
             if (floorZone != null && _zones.TryGetValue(floorZone.InstanceID, out match))
                 return true;
 
@@ -1587,6 +1561,70 @@ namespace ParaEstate.Services
             AlwaysVisibleEntryDoorIds.Clear();
         }
 
+        private void ReconcileHiddenCharacters(ulong activeHh)
+        {
+            _activeHiddenCharIds.Clear();
+
+            var charMgr = CharacterManager.Instance;
+            var loadedVisuals = charMgr?.LoadedCharacterVisuals;
+
+            if (charMgr != null && loadedVisuals != null && _darkenedLots.Count > 0)
+            {
+                foreach (var kvp in loadedVisuals)
+                {
+                    ulong charGuid = kvp.Key;
+                    var visual = kvp.Value;
+                    if (visual == null)
+                        continue;
+
+                    var ch = charMgr.GetCharacterByGUID(charGuid);
+                    if (ch?.Data == null || ch.Data.IsDeadOrTakenAway)
+                        continue;
+
+                    if (activeHh != 0 && AccessControlService.GetCharacterHouseholdGuid(ch) == activeHh)
+                        continue;
+
+                    DarkenedZoneState? zState = null;
+                    var charZone = ch.Data.OnZoneWallObject;
+                    if (charZone != null)
+                    {
+                        _zones.TryGetValue(charZone.InstanceID, out zState);
+                    }
+                    else
+                    {
+                        if (!TryFindDarkenedZoneFast2D(ch.Data.Position, out zState))
+                            TryFindDarkenedZoneFast2D(visual.transform.position, out zState);
+                    }
+
+                    if (zState != null && zState.TargetDarkness > 0.5f && zState.CurrentDarkness >= 0.35f)
+                    {
+                        _activeHiddenCharIds.Add(charGuid);
+                        HiddenCharacterGuids.Add(charGuid);
+                        _hiddenCharacters[charGuid] = visual;
+                        if (visual.IsVisible)
+                            visual.SetVisibility(false);
+                    }
+                }
+            }
+
+            _staleUlongKeys.Clear();
+            foreach (var kvp in _hiddenCharacters)
+            {
+                if (!_activeHiddenCharIds.Contains(kvp.Key))
+                {
+                    HiddenCharacterGuids.Remove(kvp.Key);
+                    if (kvp.Value != null)
+                    {
+                        kvp.Value.SetVisibility(true);
+                        kvp.Value.IsVisibilityDirty = true;
+                    }
+                    _staleUlongKeys.Add(kvp.Key);
+                }
+            }
+            for (int i = 0; i < _staleUlongKeys.Count; i++)
+                _hiddenCharacters.Remove(_staleUlongKeys[i]);
+        }
+
         private void RestoreAllNonZoneResources()
         {
             foreach (var kvp in _renderers)
@@ -1607,6 +1645,7 @@ namespace ParaEstate.Services
             }
             _suppressedSunbeams.Clear();
 
+            HiddenCharacterGuids.Clear();
             foreach (var kvp in _hiddenCharacters)
             {
                 if (kvp.Value != null)

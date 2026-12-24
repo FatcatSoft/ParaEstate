@@ -48,6 +48,8 @@ namespace ParaEstate.UI
                 return;
             _nextRefreshTime = Time.unscaledTime + 0.4f;
 
+            Plugin.UpdateChecker?.FlushPendingLogsOnMainThread();
+
             bool shouldShow = ShouldShow();
             if (!shouldShow)
             {

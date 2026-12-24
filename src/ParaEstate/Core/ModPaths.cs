@@ -17,20 +17,23 @@ namespace ParaEstate.Core
         private static readonly Regex AutosaveSuffixRegex = new(@"\s*\(autosave\d*\)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
         private static string? _cachedPluginDirectory;
+        private static string? _cachedLocalizationDirectory;
+        private static string? _cachedBundledPresetsDirectory;
         private static string? _cachedSaveDataDirectory;
+        private static string? _cachedLegacySaveDataDirectory;
         private static string? _cachedUserPresetsDirectory;
 
         public static string PluginDirectory =>
             _cachedPluginDirectory ??= (Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? AppContext.BaseDirectory);
 
         public static string LocalizationDirectory =>
-            Path.Combine(PluginDirectory, "Localization");
+            _cachedLocalizationDirectory ??= Path.Combine(PluginDirectory, "Localization");
 
         /// <summary>
         /// Bundled New Game presets shipped alongside the plugin DLL.
         /// </summary>
         public static string BundledPresetsDirectory =>
-            Path.Combine(PluginDirectory, "Presets");
+            _cachedBundledPresetsDirectory ??= Path.Combine(PluginDirectory, "Presets");
 
         /// <summary>
         /// User-created or downloaded New Game presets stored in AppData so they survive mod updates.
@@ -101,13 +104,17 @@ namespace ParaEstate.Core
         {
             get
             {
-                string baseDir = !string.IsNullOrEmpty(Application.persistentDataPath)
-                    ? Application.persistentDataPath
-                    : Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                        "AppData", "LocalLow", "Paralives", "Paralives");
+                if (_cachedLegacySaveDataDirectory == null)
+                {
+                    string baseDir = !string.IsNullOrEmpty(Application.persistentDataPath)
+                        ? Application.persistentDataPath
+                        : Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                            "AppData", "LocalLow", "Paralives", "Paralives");
 
-                return Path.Combine(baseDir, "ModData", LegacyModFolderName);
+                    _cachedLegacySaveDataDirectory = Path.Combine(baseDir, "ModData", LegacyModFolderName);
+                }
+                return _cachedLegacySaveDataDirectory;
             }
         }
 

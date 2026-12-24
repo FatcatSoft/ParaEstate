@@ -127,7 +127,7 @@ namespace ParaEstate.Services
 
         /// <summary>
         /// Returns true if the given household controls the specified room zone for decorating/furnishing
-        /// (either as owner-occupier or as active tenant).
+        /// (either as owner-occupier, as active tenant, or as full-lot owner over Common/unassigned rooms).
         /// </summary>
         public static bool DoesHouseholdControlZone(LotMultiPropertyData lotData, int zoneInstanceId, ulong householdGuid)
         {
@@ -136,14 +136,14 @@ namespace ParaEstate.Services
 
             var unit = lotData.FindUnitByZoneId(zoneInstanceId);
             if (unit == null || unit.Category == UnitCategory.Common)
-                return false;
+                return lotData.OwnsAllPrivateUnits(householdGuid);
 
             return unit.GetEffectiveControllerHouseholdGuid() == householdGuid;
         }
 
         /// <summary>
         /// Returns true if the given household owns (and is not merely renting) the specified room zone
-        /// and has full structural modification rights over it.
+        /// and has full structural modification rights over it (including Common/unassigned rooms for a full-lot owner).
         /// </summary>
         public static bool DoesHouseholdOwnZoneStructurally(LotMultiPropertyData lotData, int zoneInstanceId, ulong householdGuid)
         {
@@ -152,7 +152,7 @@ namespace ParaEstate.Services
 
             var unit = lotData.FindUnitByZoneId(zoneInstanceId);
             if (unit == null || unit.Category == UnitCategory.Common)
-                return false;
+                return lotData.OwnsAllPrivateUnits(householdGuid);
 
             return unit.OwnerHouseholdGuid == householdGuid && unit.Occupancy != OccupancyStatus.Rented;
         }
@@ -331,6 +331,15 @@ namespace ParaEstate.Services
 
             if (ownsA && ownsB)
                 return WallBuildPermission.Full;
+
+            // A full-lot owner retains full structural/cutout access on exterior walls of their
+            // own unrented units and Common/unassigned areas (rented units have ownsA == ownsB == false,
+            // so their exterior walls remain blocked).
+            if (lotData.OwnsAllPrivateUnits(householdGuid) &&
+                ((ownsA && !sides.ZoneOnSideB.HasValue) || (ownsB && !sides.ZoneOnSideA.HasValue)))
+            {
+                return WallBuildPermission.Full;
+            }
 
             // Handle island rooms (e.g. a small room/column enclosed inside a larger owned room):
             // Paralives only lists the island's walls in the inner room's Segments, leaving the opposite side null.
@@ -610,7 +619,8 @@ namespace ParaEstate.Services
             if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
                 return true;
 
-            if (Plugin.Ownership.DoesHouseholdControlAnyUnitOnLot(lotGuid, householdGuid))
+            if (Plugin.Ownership.DoesHouseholdControlAnyUnitOnLot(lotGuid, householdGuid) ||
+                lotData.OwnsAllPrivateUnits(householdGuid))
                 return true;
 
             for (int i = 0; i < lotData.Units.Count; i++)
@@ -634,12 +644,60 @@ namespace ParaEstate.Services
             return item != null && item.Hole != null && item.Hole.WallHole;
         }
 
+        private int _canPlaceCacheFrame = -1;
+        private int _canPlaceCacheItemId;
+        private int _canPlaceCachePlayerIndex;
+        private Vector3 _canPlaceCachePos;
+        private int _canPlaceCacheWallId;
+        private int _canPlaceCacheWallSide;
+        private int _canPlaceCacheFloorZoneId;
+        private bool _canPlaceCacheAllowed;
+        private string? _canPlaceCacheReason;
+
         /// <summary>
         /// Checks whether an item can be placed at its current position/wall/floor by the active player.
+        /// Results are cached per frame for identical item/placement coordinates to avoid redundant checks
+        /// across multiple Build Mode hooks firing in the same frame.
         /// </summary>
         public bool CanPlaceItem(ItemObjectRoot? item, Player? player, out string? denialReason)
         {
-            return EvaluateItemPermission(item, player, isDeletion: false, out denialReason);
+            if (item == null)
+            {
+                denialReason = null;
+                return true;
+            }
+
+            int frame = Time.frameCount;
+            int itemId = item.InstanceID;
+            int playerIdx = player != null ? player.PlayerIndex : -1;
+            Vector3 pos = item.transform.position;
+            int wallId = item.WallSectionPlacedOn?.Wall != null ? item.WallSectionPlacedOn.Wall.InstanceID : 0;
+            int wallSide = (int)item.WallSideOn;
+            int floorZoneId = item.FloorPlacedOn?.WallZone != null ? item.FloorPlacedOn.WallZone.InstanceID : 0;
+
+            if (frame == _canPlaceCacheFrame &&
+                itemId == _canPlaceCacheItemId &&
+                playerIdx == _canPlaceCachePlayerIndex &&
+                wallId == _canPlaceCacheWallId &&
+                wallSide == _canPlaceCacheWallSide &&
+                floorZoneId == _canPlaceCacheFloorZoneId &&
+                pos == _canPlaceCachePos)
+            {
+                denialReason = _canPlaceCacheReason;
+                return _canPlaceCacheAllowed;
+            }
+
+            bool allowed = EvaluateItemPermission(item, player, isDeletion: false, out denialReason);
+            _canPlaceCacheFrame = frame;
+            _canPlaceCacheItemId = itemId;
+            _canPlaceCachePlayerIndex = playerIdx;
+            _canPlaceCachePos = pos;
+            _canPlaceCacheWallId = wallId;
+            _canPlaceCacheWallSide = wallSide;
+            _canPlaceCacheFloorZoneId = floorZoneId;
+            _canPlaceCacheAllowed = allowed;
+            _canPlaceCacheReason = denialReason;
+            return allowed;
         }
 
         /// <summary>
@@ -729,6 +787,136 @@ namespace ParaEstate.Services
             }
 
             denialReason = Loc.T("build.new_walls_owned_only");
+            return false;
+        }
+
+        /// <summary>
+        /// Checks whether a new wall segment can start from an existing corner/wall node
+        /// (e.g. a boundary corner shared with a common area, exterior, or neighboring unit).
+        /// Allowed if the node touches or lies inside any room structurally owned by the active household;
+        /// CanCompleteWallPlacement will still verify that the resulting wall stays inside the owned unit.
+        /// </summary>
+        public bool CanStartWallAtNode(NodeObject? node, Player? player, out string? denialReason)
+        {
+            denialReason = null;
+            if (node == null || SandboxBuildAnywhere || (player != null && player.IsEditingTown))
+                return true;
+
+            Vector3 pos = node.Position;
+            ulong rawLot = node.LotPlacedOnGUID;
+            if (rawLot == 0 && LotManager.Instance != null)
+                rawLot = LotManager.Instance.GetLotFromPosition(pos);
+            if (rawLot == 0 && player != null)
+                rawLot = player.CameraLookingAtLotGUID;
+
+            ulong lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(rawLot);
+            if (lotGuid == 0)
+                return true;
+
+            if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var lotData) || lotData == null)
+                return true;
+
+            int targetLayer = node.Layer;
+            var zones = Plugin.ZoneRegistry.GetLotWallZones(lotGuid);
+
+            bool touchedTenantZone = false;
+            bool touchedLandlordZone = false;
+
+            // 1. Check if this node is a boundary vertex of any room on the same floor layer.
+            for (int i = 0; i < zones.Count; i++)
+            {
+                var zObj = zones[i];
+                if (zObj == null || zObj.Layer != targetLayer || zObj.Segments == null)
+                    continue;
+
+                bool touchesNode = false;
+                for (int s = 0; s < zObj.Segments.Count; s++)
+                {
+                    var zs = zObj.Segments[s];
+                    if (zs == null)
+                        continue;
+
+                    if (zs.FirstNode == node ||
+                        (zs.Segment != null && (zs.Segment.NodeA == node || zs.Segment.NodeB == node)))
+                    {
+                        touchesNode = true;
+                        break;
+                    }
+
+                    if (zs.FirstNode != null)
+                    {
+                        float dx = zs.FirstNode.Position.x - pos.x;
+                        float dz = zs.FirstNode.Position.z - pos.z;
+                        if (dx * dx + dz * dz <= 0.0025f)
+                        {
+                            touchesNode = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!touchesNode)
+                    continue;
+
+                if (DoesHouseholdOwnZoneStructurally(lotData, zObj.InstanceID, householdGuid))
+                    return true;
+
+                if (IsHouseholdTenantOfZone(lotData, zObj.InstanceID, householdGuid))
+                    touchedTenantZone = true;
+                else if (IsHouseholdLandlordOfZone(lotData, zObj.InstanceID, householdGuid))
+                    touchedLandlordZone = true;
+            }
+
+            // 2. Fallback for standalone interior partition nodes or island-room corners
+            //    (where the surrounding owned room does not list the island's vertices in its outer perimeter):
+            //    probe the node position and 4 tiny diagonal offsets (5cm) and resolve the smallest containing zone.
+            const float probeOffset = 0.05f;
+            ReadOnlySpan<float> offsetsX = stackalloc float[] { 0f, probeOffset, -probeOffset, probeOffset, -probeOffset };
+            ReadOnlySpan<float> offsetsZ = stackalloc float[] { 0f, probeOffset, probeOffset, -probeOffset, -probeOffset };
+
+            for (int p = 0; p < offsetsX.Length; p++)
+            {
+                float px = pos.x + offsetsX[p];
+                float pz = pos.z + offsetsZ[p];
+
+                ZoneWallObject? matchedZone = null;
+                float bestArea = float.MaxValue;
+                for (int i = 0; i < zones.Count; i++)
+                {
+                    var zObj = zones[i];
+                    if (zObj == null || zObj.Layer != targetLayer)
+                        continue;
+
+                    if (!ZoneRegistryService.IsPointInsideZoneXZ(zObj, px, pz))
+                        continue;
+
+                    float area = zObj.SurfaceArea > 0f ? zObj.SurfaceArea : float.MaxValue;
+                    if (area < bestArea)
+                    {
+                        bestArea = area;
+                        matchedZone = zObj;
+                    }
+                }
+
+                if (matchedZone == null)
+                    continue;
+
+                if (DoesHouseholdOwnZoneStructurally(lotData, matchedZone.InstanceID, householdGuid))
+                    return true;
+
+                if (IsHouseholdTenantOfZone(lotData, matchedZone.InstanceID, householdGuid))
+                    touchedTenantZone = true;
+                else if (IsHouseholdLandlordOfZone(lotData, matchedZone.InstanceID, householdGuid))
+                    touchedLandlordZone = true;
+            }
+
+            if (touchedTenantZone)
+                denialReason = Loc.T("build.tenant_no_new_walls");
+            else if (touchedLandlordZone)
+                denialReason = Loc.T("build.landlord_rented_unit");
+            else
+                denialReason = Loc.T("build.new_walls_owned_only");
+
             return false;
         }
 
@@ -1100,8 +1288,10 @@ namespace ParaEstate.Services
                     }
                 }
 
-                // Unenclosed outdoor lot space (ground floor yard/sidewalk): allowed if the household owns a unit on ground floor (layer 0).
-                if (DoesHouseholdControlUnitOnFloor(lotGuid, fallbackLotData, householdGuid, 0))
+                // Unenclosed outdoor lot space (ground floor yard/sidewalk): allowed for a full-lot owner
+                // or if the household controls a unit on ground floor (layer 0).
+                if (fallbackLotData.OwnsAllPrivateUnits(householdGuid) ||
+                    DoesHouseholdControlUnitOnFloor(lotGuid, fallbackLotData, householdGuid, 0))
                     return true;
             }
 

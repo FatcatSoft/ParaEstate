@@ -55,6 +55,10 @@ namespace ParaEstate.UI
         private GameObject? _outlinesRootGo;
         private Material? _outlineVisibleMaterial;
         private Material? _outlineOccludedMaterial;
+        private Material? _outlineDashedMaterial;
+        private Texture2D? _outlineDashTexture;
+        private readonly List<LineRenderer> _outlinePool = new();
+        private int _outlineActiveCount;
 
         private void Awake()
         {
@@ -68,6 +72,7 @@ namespace ParaEstate.UI
                 Instance = null;
 
             ClearWorldOutlines();
+            _outlinePool.Clear();
 
             if (_outlinesRootGo != null)
                 Destroy(_outlinesRootGo);
@@ -77,6 +82,12 @@ namespace ParaEstate.UI
 
             if (_outlineOccludedMaterial != null)
                 Destroy(_outlineOccludedMaterial);
+
+            if (_outlineDashedMaterial != null)
+                Destroy(_outlineDashedMaterial);
+
+            if (_outlineDashTexture != null)
+                Destroy(_outlineDashTexture);
 
             if (_canvasGo != null)
                 Destroy(_canvasGo);

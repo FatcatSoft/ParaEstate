@@ -56,8 +56,21 @@ namespace ParaEstate.Services
 
     public partial class ZoneRegistryService
     {
-        private static readonly FieldInfo? ItemPriceField =
-            typeof(ItemObjectRoot).GetField("_price", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly HarmonyLib.AccessTools.FieldRef<ItemObjectRoot, int>? ItemPriceFieldRef =
+            CreateItemPriceFieldRef();
+
+        private static HarmonyLib.AccessTools.FieldRef<ItemObjectRoot, int>? CreateItemPriceFieldRef()
+        {
+            try
+            {
+                return HarmonyLib.AccessTools.FieldRefAccess<ItemObjectRoot, int>("_price");
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogVerbose("ZoneRegistryService.CreateItemPriceFieldRef", ex);
+                return null;
+            }
+        }
 
         private sealed class RoomPolygonSnapshot
         {

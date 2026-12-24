@@ -26,6 +26,9 @@ namespace ParaEstate.Services
             DefaultValueHandling = DefaultValueHandling.Ignore
         };
 
+        private static readonly JsonSerializer CompactSerializer = JsonSerializer.Create(CompactJsonSettings);
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
         private static readonly JsonSerializerSettings PrettyJsonSettings = new()
         {
             Formatting = Formatting.Indented,
@@ -63,16 +66,18 @@ namespace ParaEstate.Services
 
         public static string Encode(LotBlueprint blueprint)
         {
-            string json = JsonConvert.SerializeObject(blueprint, CompactJsonSettings);
-            byte[] utf8 = Encoding.UTF8.GetBytes(json);
-
             using var ms = new MemoryStream();
             using (var gzip = new GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            using (var sw = new StreamWriter(gzip, Utf8NoBom, bufferSize: 1024, leaveOpen: true))
+            using (var jw = new JsonTextWriter(sw) { Formatting = Formatting.None })
             {
-                gzip.Write(utf8, 0, utf8.Length);
+                CompactSerializer.Serialize(jw, blueprint);
+                jw.Flush();
             }
 
-            return Convert.ToBase64String(ms.ToArray());
+            string encoded = Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+            Plugin.LogVerboseInfo($"[Blueprint] Stream-encoded {blueprint.Units?.Count ?? 0} unit(s) -> {encoded.Length} Base64 chars.");
+            return encoded;
         }
 
         public static bool TryDecode(string encoded, out LotBlueprint? blueprint)
@@ -84,12 +89,11 @@ namespace ParaEstate.Services
             try
             {
                 byte[] compressed = Convert.FromBase64String(encoded.Trim());
-                using var input = new MemoryStream(compressed);
+                using var input = new MemoryStream(compressed, writable: false);
                 using var gzip = new GZipStream(input, CompressionMode.Decompress);
-                using var output = new MemoryStream();
-                gzip.CopyTo(output);
-                string json = Encoding.UTF8.GetString(output.ToArray());
-                blueprint = JsonConvert.DeserializeObject<LotBlueprint>(json, CompactJsonSettings);
+                using var sr = new StreamReader(gzip, Encoding.UTF8);
+                using var jr = new JsonTextReader(sr);
+                blueprint = CompactSerializer.Deserialize<LotBlueprint>(jr);
                 return blueprint != null && blueprint.Units != null && blueprint.Units.Count > 0;
             }
             catch (Exception ex)

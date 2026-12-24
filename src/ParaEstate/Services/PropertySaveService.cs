@@ -93,6 +93,7 @@ namespace ParaEstate.Services
                     SavedGameGuid = savedGameGuid
                 };
                 HasUnsavedChanges = false;
+                Plugin.AccessControl?.ClearAllGuestPasses();
                 Plugin.Log.LogInfo($"No existing multi-property data for '{exactSlotKey}' (guid={savedGameGuid}); initialized empty state.");
                 return;
             }
@@ -105,6 +106,7 @@ namespace ParaEstate.Services
                 CurrentState.SaveSlotKey = exactSlotKey;
                 CurrentState.SavedGameGuid = savedGameGuid;
                 HasUnsavedChanges = false;
+                Plugin.AccessControl?.RestoreGuestPassesFromSaveState(CurrentState);
 
                 Plugin.Log.LogInfo($"Loaded multi-property data for '{exactSlotKey}' ({CurrentState.Lots.Count} configured lots).");
             }
@@ -117,6 +119,7 @@ namespace ParaEstate.Services
                     SavedGameGuid = savedGameGuid
                 };
                 HasUnsavedChanges = false;
+                Plugin.AccessControl?.ClearAllGuestPasses();
             }
         }
 
@@ -183,6 +186,8 @@ namespace ParaEstate.Services
                 CurrentState.SaveSlotKey = slotKey;
                 if (targetGuid != 0)
                     CurrentState.SavedGameGuid = targetGuid;
+
+                Plugin.AccessControl?.SyncGuestPassesToSaveState(CurrentState);
 
                 string json = JsonConvert.SerializeObject(CurrentState, JsonSettings);
 

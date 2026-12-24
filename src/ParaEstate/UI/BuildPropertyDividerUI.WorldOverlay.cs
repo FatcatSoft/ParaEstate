@@ -173,10 +173,21 @@ namespace ParaEstate.UI
                     }
                     else
                     {
-                        CreateDashedPolyline(points, isClosed, lineColor, lineWidth, dashLength: 0.36f, gapLength: 0.24f);
+                        // Single tiled LineRenderer per loop using an 8x1 procedural dash texture (0.60m dash+gap cycle).
+                        CreateOutlinePolyline(
+                            points,
+                            isClosed,
+                            lineColor,
+                            lineWidth,
+                            _outlineDashedMaterial ?? _outlineVisibleMaterial,
+                            dashCycleMeters: _outlineDashedMaterial != null ? 0.60f : 0f);
                     }
                 }
             }
+
+            Plugin.LogVerboseInfo(
+                $"[WorldOverlay] Rebuilt outlines: active={_outlineActiveCount}, pool={_outlinePool.Count}, " +
+                $"dashedShader={_outlineDashedMaterial?.shader?.name ?? "none"}");
         }
 
         private static List<(List<BoundaryEdge> Edges, bool IsClosed)> BuildBoundaryChains(List<BoundaryEdge> edges)
@@ -355,16 +366,51 @@ namespace ParaEstate.UI
             return (points, isClosed);
         }
 
-        private void CreateOutlinePolyline(List<Vector3> points, bool isClosed, Color color, float width, Material? material)
+        private LineRenderer? AcquireOutlineRenderer()
         {
-            if (_outlinesRootGo == null || points.Count < 2)
-                return;
+            if (_outlinesRootGo == null)
+                return null;
+
+            while (_outlineActiveCount < _outlinePool.Count)
+            {
+                var existing = _outlinePool[_outlineActiveCount];
+                if (existing != null)
+                {
+                    _outlineActiveCount++;
+                    if (!existing.gameObject.activeSelf)
+                        existing.gameObject.SetActive(true);
+                    return existing;
+                }
+                _outlinePool.RemoveAt(_outlineActiveCount);
+            }
 
             var go = new GameObject("OutlineLoop", typeof(LineRenderer));
             go.transform.SetParent(_outlinesRootGo.transform, false);
 
             var lr = go.GetComponent<LineRenderer>();
             lr.useWorldSpace = true;
+            lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            lr.receiveShadows = false;
+            _outlinePool.Add(lr);
+            _outlineActiveCount++;
+            return lr;
+        }
+
+        private void CreateOutlinePolyline(
+            List<Vector3> points,
+            bool isClosed,
+            Color color,
+            float width,
+            Material? material,
+            float dashCycleMeters = 0f)
+        {
+            if (_outlinesRootGo == null || points.Count < 2)
+                return;
+
+            var lr = AcquireOutlineRenderer();
+            if (lr == null)
+                return;
+
             lr.loop = isClosed;
             lr.positionCount = points.Count;
             for (int i = 0; i < points.Count; i++)
@@ -376,43 +422,20 @@ namespace ParaEstate.UI
             lr.numCapVertices = isClosed ? 0 : 4;
             lr.startColor = color;
             lr.endColor = color;
-            lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            lr.receiveShadows = false;
+
+            if (dashCycleMeters > 0.01f)
+            {
+                lr.textureMode = LineTextureMode.Tile;
+                lr.textureScale = new Vector2(1f / dashCycleMeters, 1f);
+            }
+            else
+            {
+                lr.textureMode = LineTextureMode.Stretch;
+                lr.textureScale = Vector2.one;
+            }
+
             if (material != null)
                 lr.sharedMaterial = material;
-        }
-
-        private void CreateDashedPolyline(List<Vector3> points, bool isClosed, Color color, float width, float dashLength, float gapLength)
-        {
-            int segCount = isClosed ? points.Count : points.Count - 1;
-            for (int i = 0; i < segCount; i++)
-            {
-                Vector3 a = points[i];
-                Vector3 b = points[(i + 1) % points.Count];
-                CreateDashedOutlineSegments(a, b, color, width, dashLength, gapLength);
-            }
-        }
-
-        private void CreateDashedOutlineSegments(Vector3 start, Vector3 end, Color color, float width, float dashLength, float gapLength)
-        {
-            Vector3 delta = end - start;
-            float totalLen = delta.magnitude;
-            if (totalLen <= 0.05f)
-                return;
-
-            Vector3 dir = delta / totalLen;
-            float step = dashLength + gapLength;
-            float dist = 0f;
-
-            while (dist < totalLen)
-            {
-                float segEnd = Mathf.Min(dist + dashLength, totalLen);
-                if (segEnd - dist >= 0.04f)
-                {
-                    CreateOutlineSegment(start + dir * dist, start + dir * segEnd, color, width, _outlineVisibleMaterial);
-                }
-                dist += step;
-            }
         }
 
         private void EnsureOutlinesRoot()
@@ -421,6 +444,8 @@ namespace ParaEstate.UI
             {
                 _outlinesRootGo = new GameObject("ParaEstate_UnitOutlinesRoot");
                 DontDestroyOnLoad(_outlinesRootGo);
+                _outlinePool.Clear();
+                _outlineActiveCount = 0;
             }
 
             if (_outlineVisibleMaterial == null)
@@ -465,36 +490,46 @@ namespace ParaEstate.UI
                     }
                 }
             }
-        }
 
-        private void CreateOutlineSegment(Vector3 start, Vector3 end, Color color, float width, Material? material)
-        {
-            if (_outlinesRootGo == null)
-                return;
+            if (_outlineDashTexture == null)
+            {
+                _outlineDashTexture = new Texture2D(8, 1, TextureFormat.RGBA32, false)
+                {
+                    wrapMode = TextureWrapMode.Repeat,
+                    filterMode = FilterMode.Point,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                Color[] pixels = new Color[8];
+                for (int i = 0; i < 8; i++)
+                    pixels[i] = i < 5 ? Color.white : new Color(1f, 1f, 1f, 0f);
+                _outlineDashTexture.SetPixels(pixels);
+                _outlineDashTexture.Apply(false, true);
+            }
 
-            var segGo = new GameObject("OutlineEdge", typeof(LineRenderer));
-            segGo.transform.SetParent(_outlinesRootGo.transform, false);
-
-            var lr = segGo.GetComponent<LineRenderer>();
-            lr.useWorldSpace = true;
-            lr.positionCount = 2;
-            lr.SetPosition(0, start);
-            lr.SetPosition(1, end);
-            lr.startWidth = width;
-            lr.endWidth = width;
-            lr.numCapVertices = 4;
-            lr.startColor = color;
-            lr.endColor = color;
-            lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            lr.receiveShadows = false;
-            if (material != null)
-                lr.sharedMaterial = material;
+            if (_outlineDashedMaterial == null)
+            {
+                var dashShader = Shader.Find("Sprites/Default") ?? Shader.Find("UI/Default");
+                if (dashShader != null)
+                {
+                    _outlineDashedMaterial = new Material(dashShader)
+                    {
+                        mainTexture = _outlineDashTexture,
+                        renderQueue = 3100,
+                        hideFlags = HideFlags.HideAndDontSave
+                    };
+                }
+            }
         }
 
         private void ClearWorldOutlines()
         {
-            if (_outlinesRootGo != null)
-                NativeUIStyles.ClearChildren(_outlinesRootGo.transform);
+            for (int i = 0; i < _outlinePool.Count; i++)
+            {
+                var lr = _outlinePool[i];
+                if (lr != null && lr.gameObject.activeSelf)
+                    lr.gameObject.SetActive(false);
+            }
+            _outlineActiveCount = 0;
         }
 
         private static Color GetUnitOutlineColor(LotMultiPropertyData lotData, PropertyUnit unit, ulong currentHh, bool editable)

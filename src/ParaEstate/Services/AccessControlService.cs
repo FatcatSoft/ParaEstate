@@ -133,6 +133,75 @@ namespace ParaEstate.Services
         }
 
         /// <summary>
+        /// Copies currently active temporary guest passes into the save sidecar state before flushing to disk.
+        /// </summary>
+        public void SyncGuestPassesToSaveState(SaveMultiPropertyState? state)
+        {
+            if (state == null)
+                return;
+
+            state.ActiveGuestPasses ??= new List<PersistedGuestPass>();
+            state.ActiveGuestPasses.Clear();
+
+            foreach (var pass in _explicitGuests.Values)
+            {
+                if (pass.LotGuid == 0 || string.IsNullOrEmpty(pass.UnitId) || pass.CharacterGuid == 0)
+                    continue;
+
+                state.ActiveGuestPasses.Add(new PersistedGuestPass
+                {
+                    LotGuid = pass.LotGuid,
+                    UnitId = pass.UnitId,
+                    CharacterGuid = pass.CharacterGuid,
+                    GrantedAtGameMinutes = pass.GrantedAtGameMinutes,
+                    LeftAtGameMinutes = pass.LeftAtGameMinutes,
+                    HasArrived = pass.HasArrived
+                });
+            }
+        }
+
+        /// <summary>
+        /// Restores active temporary guest passes from the loaded save sidecar state so players
+        /// who saved while visiting another apartment keep their access on reload.
+        /// </summary>
+        public void RestoreGuestPassesFromSaveState(SaveMultiPropertyState? state)
+        {
+            ClearAllGuestPasses();
+
+            var persisted = state?.ActiveGuestPasses;
+            if (persisted == null || persisted.Count == 0)
+                return;
+
+            for (int i = 0; i < persisted.Count; i++)
+            {
+                var p = persisted[i];
+                if (p == null || p.LotGuid == 0 || string.IsNullOrEmpty(p.UnitId) || p.CharacterGuid == 0)
+                    continue;
+
+                ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(p.LotGuid);
+                if (canonical == 0)
+                    canonical = p.LotGuid;
+
+                var key = (canonical, p.UnitId, p.CharacterGuid);
+                _explicitGuests[key] = new GuestPassState
+                {
+                    LotGuid = canonical,
+                    UnitId = p.UnitId,
+                    CharacterGuid = p.CharacterGuid,
+                    GrantedAtGameMinutes = p.GrantedAtGameMinutes,
+                    LeftAtGameMinutes = p.LeftAtGameMinutes,
+                    HasArrived = p.HasArrived
+                };
+            }
+
+            if (_explicitGuests.Count > 0)
+            {
+                Plugin.Log.LogInfo($"[AccessControl] Restored {_explicitGuests.Count} active guest pass(es) from save sidecar.");
+                RoomVisibilityService.Instance?.MarkDirty();
+            }
+        }
+
+        /// <summary>
         /// Called periodically from AdvanceTime.Update. During evening/night hours (18:30 - 06:00),
         /// gently sends non-working NPC residents of loaded multi-property lots back to their own
         /// residential apartments so apartment buildings feel lived-in and neighbors are home to visit.
@@ -553,6 +622,40 @@ namespace ParaEstate.Services
         }
 
         /// <summary>
+        /// Zero-allocation pre-filter for Live Mode hover checks (InteractionManager.ItemHasInteractions)
+        /// that rejects non-wall items, vanilla lots, and interior walls BEFORE calling
+        /// GetComponentInChildren&lt;ItemObjectDoor&gt;() or allocating character/option lists.
+        /// </summary>
+        public bool CouldBeVisitDoor(ItemObjectRoot? item)
+        {
+            if (item == null)
+                return false;
+
+            var wall = item.WallSectionPlacedOn?.Wall;
+            if (wall == null || wall.LotPlacedOnGUID == 0)
+                return false;
+
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || lots.Count == 0)
+                return false;
+
+            ulong canonicalLot = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(wall.LotPlacedOnGUID);
+            if (!lots.TryGetValue(canonicalLot, out var lotData) ||
+                lotData == null ||
+                !lotData.IsMultiPropertyEnabled)
+            {
+                return false;
+            }
+
+            if (!Plugin.ZoneRegistry.TryGetWallSides(canonicalLot, wall.InstanceID, out var sides) || sides == null)
+                return false;
+
+            PropertyUnit? unitA = sides.ZoneOnSideA.HasValue ? lotData.FindUnitByZoneId(sides.ZoneOnSideA.Value) : null;
+            PropertyUnit? unitB = sides.ZoneOnSideB.HasValue ? lotData.FindUnitByZoneId(sides.ZoneOnSideB.Value) : null;
+            return unitA != unitB;
+        }
+
+        /// <summary>
         /// Inspects a clicked item to determine whether it is a condo entrance door (leading into a ResidentsOnly
         /// Common area) or a residential apartment entry door on a multi-property lot, and builds the list of
         /// Visit / End Visit options available for the selected characters.
@@ -562,11 +665,8 @@ namespace ParaEstate.Services
             IReadOnlyList<AssetCharacter>? selectedCharacters,
             out List<DoorVisitOption> options)
         {
-            options = new List<DoorVisitOption>();
+            options = null!;
             if (item == null || selectedCharacters == null || selectedCharacters.Count == 0)
-                return false;
-
-            if (item.GetComponentInChildren<ItemObjectDoor>() == null)
                 return false;
 
             var wall = item.WallSectionPlacedOn?.Wall;
@@ -590,6 +690,11 @@ namespace ParaEstate.Services
             // Ignore interior doors inside the same unit (or between two unassigned rooms).
             if (unitA == unitB)
                 return false;
+
+            if (item.GetComponentInChildren<ItemObjectDoor>() == null)
+                return false;
+
+            options = new List<DoorVisitOption>();
 
             // Collect households of the selected characters so we never offer to "Visit" their own unit.
             var selectedHouseholds = new HashSet<ulong>();
@@ -840,7 +945,7 @@ namespace ParaEstate.Services
                         vis = charMgr.LoadCharacterVisual(member.GUID);
                     }
 
-                    if (vis != null && !vis.IsVisible)
+                    if (vis != null && !vis.IsVisible && !RoomVisibilityService.IsCharacterHidden(member.GUID))
                     {
                         vis.SetVisibility(true);
                         vis.IsVisibilityDirty = true;

@@ -260,33 +260,65 @@ namespace ParaEstate.Patches
             }
         }
 
-        internal static void OnGetCandidateItemsIDPostfix(AssetCharacter character, ref int[]? __result)
+        internal static void OnGetCandidateItemsIDPostfix(AssetCharacter character, AssetLot? __1, ref int[]? __result)
         {
             if (character == null || __result == null || __result.Length == 0 || ItemManager.Instance == null)
                 return;
 
             var itemMgr = ItemManager.Instance;
             List<int>? filtered = null;
-            for (int i = 0; i < __result.Length; i++)
-            {
-                int itemId = __result[i];
-                var item = itemMgr.GetItemByInstanceID(itemId);
-                if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItem(character, item))
-                {
-                    if (filtered == null)
-                    {
-                        filtered = new List<int>(__result.Length);
-                        for (int j = 0; j < i; j++)
-                            filtered.Add(__result[j]);
-                    }
-                    continue;
-                }
 
-                filtered?.Add(itemId);
+            if (__1 != null)
+            {
+                if (!Plugin.AccessControl.TryCreateAutonomyBatchContext(character, __1.GUID, out var batchCtx))
+                    return;
+
+                for (int i = 0; i < __result.Length; i++)
+                {
+                    int itemId = __result[i];
+                    var item = itemMgr.GetItemByInstanceID(itemId);
+                    if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItemInBatch(character, item, in batchCtx))
+                    {
+                        if (filtered == null)
+                        {
+                            filtered = new List<int>(__result.Length);
+                            for (int j = 0; j < i; j++)
+                                filtered.Add(__result[j]);
+                        }
+                        continue;
+                    }
+
+                    filtered?.Add(itemId);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < __result.Length; i++)
+                {
+                    int itemId = __result[i];
+                    var item = itemMgr.GetItemByInstanceID(itemId);
+                    if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItem(character, item))
+                    {
+                        if (filtered == null)
+                        {
+                            filtered = new List<int>(__result.Length);
+                            for (int j = 0; j < i; j++)
+                                filtered.Add(__result[j]);
+                        }
+                        continue;
+                    }
+
+                    filtered?.Add(itemId);
+                }
             }
 
             if (filtered != null)
             {
+                if (__1 != null)
+                {
+                    Plugin.LogVerboseInfo(
+                        $"[AutonomyBatch] Filtered {__result.Length} -> {filtered.Count} candidate item(s) for char {character.GUID} on lot {__1.GUID}");
+                }
                 __result = filtered.ToArray();
             }
         }
@@ -311,18 +343,14 @@ namespace ParaEstate.Patches
             if (character == null || lot == null || itemsFound == null || itemsFound.Count == 0 || ItemManager.Instance == null)
                 return;
 
-            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lot.GUID);
-            if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(canonical, out var lotData) ||
-                lotData == null || !lotData.IsMultiPropertyEnabled)
-            {
+            if (!Plugin.AccessControl.TryCreateAutonomyBatchContext(character, lot.GUID, out var batchCtx))
                 return;
-            }
 
             var itemMgr = ItemManager.Instance;
             for (int i = itemsFound.Count - 1; i >= 0; i--)
             {
                 var item = itemMgr.GetItemByInstanceID(itemsFound[i]);
-                if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItem(character, item))
+                if (item != null && !Plugin.AccessControl.CanCharacterAutonomouslyUseItemInBatch(character, item, in batchCtx))
                 {
                     itemsFound.RemoveAt(i);
                 }
@@ -857,6 +885,54 @@ namespace ParaEstate.Patches
         }
 
         /// <summary>
+        /// Postfix on CharacterInLotOwnedByCurrentHouseholdEvaluator.Evaluate:
+        /// Used by interactions such as "Ask to leave". On a multi-property lot, a neighbor standing
+        /// inside their OWN apartment, another unit, or a shared Common hallway must NOT be treated
+        /// as standing inside the current household's home — only characters physically inside a
+        /// private/commercial unit controlled by the current household qualify.
+        /// </summary>
+        internal static void OnCharacterInLotOwnedByCurrentHouseholdEvaluate(ContextData data, ref bool __result)
+        {
+            if (!__result || data.CharacterGUID == 0 || CharacterManager.Instance == null || HouseholdManager.Instance == null)
+                return;
+
+            ulong currentHh = HouseholdManager.Instance.CurrentHouseholdGUID;
+            if (currentHh == 0)
+                return;
+
+            var character = CharacterManager.Instance.GetCharacterByGUID(data.CharacterGUID);
+            if (character?.Data == null)
+                return;
+
+            ulong currentLotGuid = CharacterManager.Instance.GetLotForCharacter(character);
+            if (currentLotGuid == 0)
+                return;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(currentLotGuid);
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || !lots.TryGetValue(canonical, out var lotData) ||
+                lotData == null || !lotData.IsMultiPropertyEnabled)
+            {
+                return;
+            }
+
+            if (!Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(character.Data.Position, out _, out var zone, canonical) ||
+                zone == null)
+            {
+                __result = false;
+                return;
+            }
+
+            var unit = lotData.FindUnitByZoneId(zone.InstanceID);
+            if (unit == null ||
+                unit.Category == Models.UnitCategory.Common ||
+                unit.GetEffectiveControllerHouseholdGuid() != currentHh)
+            {
+                __result = false;
+            }
+        }
+
+        /// <summary>
         /// Postfix on IsInOwnedLotEvaluator.Evaluate:
         /// - On multi-property lots, standing in the street, common hallway, downstairs commercial shop,
         ///   or a rented-out unit should NOT count as "already home" so GoHome walks the Parafolk into their apartment.
@@ -1048,6 +1124,14 @@ namespace ParaEstate.Patches
         internal static void OnUpdateCharacterVisualLoadedPostfix()
         {
             Plugin.AccessControl.MaintainActiveVisitHostVisuals();
+        }
+
+        internal static void OnCharacterVisualSetVisibilityPrefix(CharacterVisual __instance, ref bool __0)
+        {
+            if (__0 && __instance != null && Services.RoomVisibilityService.IsCharacterHidden(__instance.CharacterGUID))
+            {
+                __0 = false;
+            }
         }
     }
 }

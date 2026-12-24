@@ -11,6 +11,129 @@ namespace ParaEstate.Services
     public partial class AccessControlService
     {
         /// <summary>
+        /// Pre-resolved per-batch context for filtering autonomous candidate items on a multi-property lot
+        /// without re-resolving the character's current room/unit or PrimaryHome status for every item.
+        /// </summary>
+        internal readonly struct AutonomyBatchContext
+        {
+            public readonly ulong LotGuid;
+            public readonly LotMultiPropertyData LotData;
+            public readonly PropertyUnit? CharacterUnit;
+            public readonly ulong CharacterHouseholdGuid;
+            public readonly string? PrimaryHomeUnitIdOnLot;
+
+            public AutonomyBatchContext(
+                ulong lotGuid,
+                LotMultiPropertyData lotData,
+                PropertyUnit? characterUnit,
+                ulong characterHouseholdGuid,
+                string? primaryHomeUnitIdOnLot)
+            {
+                LotGuid = lotGuid;
+                LotData = lotData;
+                CharacterUnit = characterUnit;
+                CharacterHouseholdGuid = characterHouseholdGuid;
+                PrimaryHomeUnitIdOnLot = primaryHomeUnitIdOnLot;
+            }
+        }
+
+        internal bool TryCreateAutonomyBatchContext(
+            AssetCharacter? character,
+            ulong rawLotGuid,
+            out AutonomyBatchContext context)
+        {
+            context = default;
+            if (character == null || rawLotGuid == 0)
+                return false;
+
+            ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(rawLotGuid);
+            var lots = Plugin.SaveService?.CurrentState?.Lots;
+            if (lots == null || !lots.TryGetValue(canonical, out var lotData) ||
+                lotData == null || !lotData.IsMultiPropertyEnabled)
+            {
+                return false;
+            }
+
+            PropertyUnit? charUnit = null;
+            if (character.Data != null &&
+                Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(character.Data.Position, out ulong charLotGuid, out var charZone, canonical) &&
+                charLotGuid == canonical &&
+                charZone != null)
+            {
+                charUnit = lotData.FindUnitByZoneId(charZone.InstanceID);
+            }
+
+            ulong hhGuid = GetCharacterHouseholdGuid(character);
+            string? primaryHomeUnitId = null;
+            if (hhGuid != 0)
+            {
+                for (int i = 0; i < lotData.Units.Count; i++)
+                {
+                    var u = lotData.Units[i];
+                    if (u.Category == UnitCategory.Residential &&
+                        u.GetEffectiveControllerHouseholdGuid() == hhGuid &&
+                        Plugin.Ownership.IsPrimaryHome(hhGuid, canonical, u.UnitId))
+                    {
+                        primaryHomeUnitId = u.UnitId;
+                        break;
+                    }
+                }
+            }
+
+            context = new AutonomyBatchContext(canonical, lotData, charUnit, hhGuid, primaryHomeUnitId);
+            return true;
+        }
+
+        /// <summary>
+        /// Batch-optimized autonomy check using pre-resolved lot and character unit context.
+        /// </summary>
+        internal bool CanCharacterAutonomouslyUseItemInBatch(
+            AssetCharacter character,
+            ItemObjectRoot item,
+            in AutonomyBatchContext ctx)
+        {
+            if (character == null || item == null)
+                return true;
+
+            if (!TryResolveItemZone(item, out ulong itemLotGuid, out int itemZoneId, out bool isDoor, out var doorSides))
+                return true;
+
+            if (!CanCharacterUseResolvedItem(character, item, itemLotGuid, itemZoneId, isDoor, doorSides))
+                return false;
+
+            if (isDoor || itemLotGuid != ctx.LotGuid)
+                return true;
+
+            var itemUnit = ctx.LotData.FindUnitByZoneId(itemZoneId);
+            if (itemUnit == null)
+                return true;
+
+            if (itemUnit.Category == UnitCategory.Commercial)
+            {
+                if (ctx.CharacterUnit != null &&
+                    ctx.CharacterUnit.Category == UnitCategory.Residential &&
+                    ctx.CharacterUnit.UnitId != itemUnit.UnitId)
+                {
+                    return false;
+                }
+
+                return true;
+            }
+
+            if (itemUnit.Category == UnitCategory.Residential &&
+                ctx.CharacterHouseholdGuid != 0 &&
+                !string.IsNullOrEmpty(ctx.PrimaryHomeUnitIdOnLot) &&
+                ctx.PrimaryHomeUnitIdOnLot != itemUnit.UnitId &&
+                itemUnit.GetEffectiveControllerHouseholdGuid() == ctx.CharacterHouseholdGuid &&
+                (ctx.CharacterUnit == null || ctx.CharacterUnit.UnitId != itemUnit.UnitId))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// Checks whether a character is allowed to autonomously pick/use an item on a multi-property lot.
         /// In addition to standard access control, prevents a character currently inside their own Residential unit
         /// from autonomously wandering into a downstairs Commercial venue on the same lot (e.g. carrying home-cooked food
@@ -18,13 +141,16 @@ namespace ParaEstate.Services
         /// </summary>
         public bool CanCharacterAutonomouslyUseItem(AssetCharacter character, ItemObjectRoot item)
         {
-            if (!CanCharacterUseItem(character, item))
-                return false;
-
-            if (character?.Data == null || item == null)
+            if (character == null || item == null)
                 return true;
 
-            if (!TryResolveItemZone(item, out ulong itemLotGuid, out int itemZoneId, out _, out _))
+            if (!TryResolveItemZone(item, out ulong itemLotGuid, out int itemZoneId, out bool isDoor, out var doorSides))
+                return true;
+
+            if (!CanCharacterUseResolvedItem(character, item, itemLotGuid, itemZoneId, isDoor, doorSides))
+                return false;
+
+            if (isDoor || character.Data == null)
                 return true;
 
             if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(itemLotGuid, out var lotData) ||
@@ -66,14 +192,17 @@ namespace ParaEstate.Services
                     !Plugin.Ownership.IsPrimaryHome(hhGuid, itemLotGuid, itemUnit.UnitId) &&
                     (charUnit == null || charUnit.UnitId != itemUnit.UnitId))
                 {
-                    bool hasOtherPrimary = lotData.Units.Exists(u =>
-                        u.UnitId != itemUnit.UnitId &&
-                        u.Category == UnitCategory.Residential &&
-                        u.GetEffectiveControllerHouseholdGuid() == hhGuid &&
-                        Plugin.Ownership.IsPrimaryHome(hhGuid, itemLotGuid, u.UnitId));
-
-                    if (hasOtherPrimary)
-                        return false;
+                    for (int i = 0; i < lotData.Units.Count; i++)
+                    {
+                        var u = lotData.Units[i];
+                        if (u.UnitId != itemUnit.UnitId &&
+                            u.Category == UnitCategory.Residential &&
+                            u.GetEffectiveControllerHouseholdGuid() == hhGuid &&
+                            Plugin.Ownership.IsPrimaryHome(hhGuid, itemLotGuid, u.UnitId))
+                        {
+                            return false;
+                        }
+                    }
                 }
             }
 
@@ -111,7 +240,14 @@ namespace ParaEstate.Services
             }
 
             // 2. Direct floor placement.
-            var wallZone = rootItem.FloorPlacedOn?.WallZone;
+            // For ceiling items (lamps, fans, chandeliers), ignore non-ceiling platforms
+            // (the underside of the floor above) so we fall through to the spatial probe
+            // below the ceiling and resolve the room the item actually hangs in.
+            bool isCeilingItem = rootItem.IsCeilingItem || item.IsCeilingItem;
+            var floorPlacedOn = rootItem.FloorPlacedOn;
+            var wallZone = floorPlacedOn != null && (!isCeilingItem || floorPlacedOn.IsCeiling)
+                ? floorPlacedOn.WallZone
+                : null;
             if (wallZone != null && wallZone.LotPlacedOnGUID != 0)
             {
                 canonicalLotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(wallZone.LotPlacedOnGUID);
@@ -169,8 +305,12 @@ namespace ParaEstate.Services
             // 4. Spatial fallback using the item's world position.
             // Ceiling items (e.g. ceiling lamps in the apartment below) sit right at the upper floor's Y elevation,
             // so probe 1.0m downward to resolve the room underneath rather than the room above.
-            ulong hintLot = rootItem.LotPlacedOnGUID != 0 ? rootItem.LotPlacedOnGUID : item.LotPlacedOnGUID;
-            Vector3 spatialPos = (rootItem.IsCeilingItem || item.IsCeilingItem)
+            ulong hintLot = rootItem.LotPlacedOnGUID != 0
+                ? rootItem.LotPlacedOnGUID
+                : (item.LotPlacedOnGUID != 0
+                    ? item.LotPlacedOnGUID
+                    : (floorPlacedOn?.WallZone != null ? floorPlacedOn.WallZone.LotPlacedOnGUID : 0));
+            Vector3 spatialPos = isCeilingItem
                 ? item.transform.position - Vector3.up * 1.0f
                 : item.transform.position;
             if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(spatialPos, out ulong foundLot, out var foundZone, hintLot) &&
@@ -196,6 +336,17 @@ namespace ParaEstate.Services
             if (!TryResolveItemZone(item, out ulong lotGuid, out int zoneId, out bool isDoor, out var doorSides))
                 return true;
 
+            return CanCharacterUseResolvedItem(character, item, lotGuid, zoneId, isDoor, doorSides);
+        }
+
+        private bool CanCharacterUseResolvedItem(
+            AssetCharacter character,
+            ItemObjectRoot item,
+            ulong lotGuid,
+            int zoneId,
+            bool isDoor,
+            WallSideInfo? doorSides)
+        {
             if (isDoor && doorSides != null)
             {
                 bool canA = !doorSides.ZoneOnSideA.HasValue || CanCharacterAccessZone(lotGuid, doorSides.ZoneOnSideA.Value, character);

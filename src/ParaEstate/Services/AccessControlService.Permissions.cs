@@ -239,15 +239,27 @@ namespace ParaEstate.Services
                 rootItem = rootItem.ItemPlacedOn;
             }
 
-            // 2. Direct floor placement.
-            // For ceiling items (lamps, fans, chandeliers), ignore non-ceiling platforms
-            // (the underside of the floor above) so we fall through to the spatial probe
-            // below the ceiling and resolve the room the item actually hangs in.
+            // 2. Ceiling-mounted items (lamps, fans, chandeliers, hanging plants):
+            //    Always resolve to the room strictly BELOW the ceiling plane so the upstairs apartment's
+            //    floor platform (!IsCeiling) or elevation never claims ceiling fixtures hanging below it.
             bool isCeilingItem = rootItem.IsCeilingItem || item.IsCeilingItem;
+            if (isCeilingItem)
+            {
+                var ceilingTarget = rootItem.IsCeilingItem ? rootItem : item;
+                if (Plugin.ZoneRegistry.TryResolveCeilingItemZone(ceilingTarget, out ulong ceilLot, out var ceilZone, item.LotPlacedOnGUID) &&
+                    ceilLot != 0 && ceilZone != null)
+                {
+                    canonicalLotGuid = ceilLot;
+                    zoneId = ceilZone.InstanceID;
+                    return true;
+                }
+
+                return false;
+            }
+
+            // 3. Direct floor placement.
             var floorPlacedOn = rootItem.FloorPlacedOn;
-            var wallZone = floorPlacedOn != null && (!isCeilingItem || floorPlacedOn.IsCeiling)
-                ? floorPlacedOn.WallZone
-                : null;
+            var wallZone = floorPlacedOn != null ? floorPlacedOn.WallZone : null;
             if (wallZone != null && wallZone.LotPlacedOnGUID != 0)
             {
                 canonicalLotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(wallZone.LotPlacedOnGUID);
@@ -255,7 +267,7 @@ namespace ParaEstate.Services
                 return canonicalLotGuid != 0;
             }
 
-            // 3. Wall-mounted items (doors vs wall TVs, lights, mirrors, wall sinks, paintings, etc.).
+            // 4. Wall-mounted items (doors vs wall TVs, lights, mirrors, wall sinks, paintings, etc.).
             if (rootItem.WallSectionPlacedOn?.Wall != null)
             {
                 var wall = rootItem.WallSectionPlacedOn.Wall;
@@ -302,23 +314,55 @@ namespace ParaEstate.Services
                 }
             }
 
-            // 4. Spatial fallback using the item's world position.
-            // Ceiling items (e.g. ceiling lamps in the apartment below) sit right at the upper floor's Y elevation,
-            // so probe 1.0m downward to resolve the room underneath rather than the room above.
+            // 5. Spatial fallback using the item's world position.
             ulong hintLot = rootItem.LotPlacedOnGUID != 0
                 ? rootItem.LotPlacedOnGUID
                 : (item.LotPlacedOnGUID != 0
                     ? item.LotPlacedOnGUID
                     : (floorPlacedOn?.WallZone != null ? floorPlacedOn.WallZone.LotPlacedOnGUID : 0));
-            Vector3 spatialPos = isCeilingItem
-                ? item.transform.position - Vector3.up * 1.0f
-                : item.transform.position;
-            if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(spatialPos, out ulong foundLot, out var foundZone, hintLot) &&
+            if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(item.transform.position, out ulong foundLot, out var foundZone, hintLot) &&
                 foundLot != 0 && foundZone != null)
             {
                 canonicalLotGuid = foundLot;
                 zoneId = foundZone.InstanceID;
                 return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Resolves the world-space floor elevation (Y) of the room containing <paramref name="item"/>.
+        /// Used to project ceiling-item click coordinates down onto the floor of the room underneath.
+        /// </summary>
+        internal bool TryGetResolvedItemFloorY(ItemObjectRoot? item, out float floorY)
+        {
+            floorY = 0f;
+            if (item == null)
+                return false;
+
+            if (item.IsCeilingItem &&
+                Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out _, out var ceilZone, item.LotPlacedOnGUID) &&
+                ceilZone != null)
+            {
+                floorY = ZoneRegistryService.GetZoneFloorWorldY(ceilZone);
+                return true;
+            }
+
+            if (!TryResolveItemZone(item, out ulong lotGuid, out int zoneId, out bool isDoor, out _) ||
+                isDoor || lotGuid == 0 || zoneId == 0)
+            {
+                return false;
+            }
+
+            var zones = Plugin.ZoneRegistry.GetLotWallZones(lotGuid);
+            for (int i = 0; i < zones.Count; i++)
+            {
+                if (zones[i] != null && zones[i].InstanceID == zoneId)
+                {
+                    floorY = ZoneRegistryService.GetZoneFloorWorldY(zones[i]);
+                    return true;
+                }
             }
 
             return false;

@@ -1006,14 +1006,26 @@ namespace ParaEstate.Patches
             if (currentHouseholdGuid == 0)
                 return;
 
-            UnityEngine.Vector3 pos = item.CubeTransform != null
-                ? item.CubeTransform.LocalPosition
-                : (item.transform != null ? item.transform.position : UnityEngine.Vector3.zero);
-            UnityEngine.Vector3 probePos = item.IsCeilingItem ? pos - UnityEngine.Vector3.up * 1.1f : pos;
-            if (!Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(probePos, out ulong foundLotGuid, out var zone) ||
-                foundLotGuid == 0 || zone == null)
+            ulong foundLotGuid;
+            ZoneWallObject? zone;
+            if (item.IsCeilingItem)
             {
-                return;
+                if (!Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out foundLotGuid, out zone, item.LotPlacedOnGUID) ||
+                    foundLotGuid == 0 || zone == null)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                UnityEngine.Vector3 pos = item.CubeTransform != null
+                    ? item.CubeTransform.LocalPosition
+                    : (item.transform != null ? item.transform.position : UnityEngine.Vector3.zero);
+                if (!Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(pos, out foundLotGuid, out zone) ||
+                    foundLotGuid == 0 || zone == null)
+                {
+                    return;
+                }
             }
 
             if (!Plugin.SaveService.CurrentState.Lots.TryGetValue(foundLotGuid, out var lotData) ||

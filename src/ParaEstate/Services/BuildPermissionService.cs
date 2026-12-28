@@ -1189,22 +1189,25 @@ namespace ParaEstate.Services
                 return EvaluateItemPermission(item.ItemPlacedOn, player, isDeletion, out denialReason);
             }
 
-            // 3. Item placed on a room floor platform (or hovering over one during active placement drag).
-            // For ceiling items (lamps/fans), ignore non-ceiling platforms (e.g. underside of the floor above)
-            // so we resolve to the room BELOW the ceiling rather than the apartment upstairs.
-            ZoneWallObject? floorZone = item.FloorPlacedOn != null && (!item.IsCeilingItem || item.FloorPlacedOn.IsCeiling)
-                ? item.FloorPlacedOn.WallZone
-                : null;
-            if (floorZone == null &&
-                player?.ItemInPlacement != null &&
-                player.ItemInPlacement.Item == item &&
-                player.ItemInPlacement.LastCollidedObject != null)
+            // 3. Item placed on a room floor/ceiling platform (or hovering over one during active placement drag).
+            ZoneWallObject? floorZone = null;
+            if (item.IsCeilingItem)
             {
-                var platformRenderer = player.ItemInPlacement.LastCollidedObject.GetComponentInParent<ZoneWallPlatformRenderer>();
-                if (platformRenderer?.WallZonePlatform != null &&
-                    (!item.IsCeilingItem || platformRenderer.WallZonePlatform.IsCeiling))
+                Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out _, out floorZone, item.LotPlacedOnGUID);
+            }
+            else
+            {
+                floorZone = item.FloorPlacedOn != null ? item.FloorPlacedOn.WallZone : null;
+                if (floorZone == null &&
+                    player?.ItemInPlacement != null &&
+                    player.ItemInPlacement.Item == item &&
+                    player.ItemInPlacement.LastCollidedObject != null)
                 {
-                    floorZone = platformRenderer.WallZonePlatform.WallZone;
+                    var platformRenderer = player.ItemInPlacement.LastCollidedObject.GetComponentInParent<ZoneWallPlatformRenderer>();
+                    if (platformRenderer?.WallZonePlatform != null)
+                    {
+                        floorZone = platformRenderer.WallZonePlatform.WallZone;
+                    }
                 }
             }
 
@@ -1236,20 +1239,24 @@ namespace ParaEstate.Services
                 return false;
             }
 
-            // 4. Fallback via world position / LotPlacedOnGUID (terrain, balconies, ceiling items, or items being dragged).
+            // 4. Fallback via world position / LotPlacedOnGUID (terrain, balconies, outdoor overhangs, or items being dragged).
             Vector3 pos = item.CubeTransform != null
                 ? item.CubeTransform.LocalPosition
                 : (item.transform != null ? item.transform.position : Vector3.zero);
-            Vector3 probePos = item.IsCeilingItem ? pos - Vector3.up * 1.1f : pos;
             ulong lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(item.LotPlacedOnGUID);
             if (lotGuid == 0 && LotManager.Instance != null)
-                lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(probePos));
+                lotGuid = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(pos));
 
             if (!ShouldEnforceBuildRestrictions(lotGuid, player, out ulong householdGuid, out var fallbackLotData) || fallbackLotData == null)
                 return true;
 
-            if (Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(probePos, out ulong zoneLotGuid, out var zone, lotGuid) &&
-                zoneLotGuid == lotGuid && zone != null)
+            ZoneWallObject? zone = null;
+            ulong zoneLotGuid = 0;
+            bool foundSpatialZone = item.IsCeilingItem
+                ? Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out zoneLotGuid, out zone, lotGuid)
+                : Plugin.ZoneRegistry.TryFindZoneAtWorldPosition(pos, out zoneLotGuid, out zone, lotGuid);
+
+            if (foundSpatialZone && zoneLotGuid == lotGuid && zone != null)
             {
                 if (DoesHouseholdControlZone(fallbackLotData, zone.InstanceID, householdGuid))
                     return true;

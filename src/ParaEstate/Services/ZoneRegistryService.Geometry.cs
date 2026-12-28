@@ -192,11 +192,13 @@ namespace ParaEstate.Services
                         continue;
 
                     // NavMesh corners and floor-snapped positions can sit a few centimeters below the rendered
-                    // platform TopRenderer Y (e.g. -0.02m .. -0.08m). Avoid applying the +1.0m below-floor
-                    // penalty within [-0.12m, 0) so a crawlspace/lower floor cannot outscore the actual floor.
+                    // platform TopRenderer Y (e.g. -0.02m .. -0.08m). Keep zero penalty within [-0.12m, 0) so a
+                    // crawlspace/lower floor cannot outscore the actual floor, while applying a penalty larger
+                    // than any room height (> 12m) below -0.12m so an upper floor never steals points hanging
+                    // inside the top 12-45cm of the room below (e.g. ceiling lights, tall furniture, upper wall items).
                     float score = heightAboveFloor >= -0.12f
                         ? Mathf.Abs(heightAboveFloor)
-                        : Mathf.Abs(heightAboveFloor) + 1.0f;
+                        : Mathf.Abs(heightAboveFloor) + 16.0f;
                     // Tie-break equal-elevation nested island rooms by smaller SurfaceArea.
                     if (score < bestScore - 0.05f ||
                         (Mathf.Abs(score - bestScore) <= 0.05f && zb.SurfaceArea < bestArea))
@@ -246,6 +248,193 @@ namespace ParaEstate.Services
             {
                 // Ignore raycast errors.
                 Plugin.LogVerbose("ZoneRegistryService", ex);
+            }
+
+            return false;
+        }
+
+        private readonly List<ulong> _scratchCeilingCandidateLots = new(8);
+
+        /// <summary>
+        /// Resolves the room zone that a ceiling-mounted item (chandelier, ceiling lamp, ceiling fan, hanging plant)
+        /// physically hangs inside. In Paralives, ceiling items placed beneath an upper storey attach to the underside
+        /// of the upper room's floor platform (<c>FloorPlacedOn.IsCeiling == false</c>) and have their transform origin
+        /// anchored at the ceiling plane (identical to the upper room's floor Y). This method strictly requires the
+        /// resolved room's floor Y to lie below the ceiling attachment point so the upstairs room can never be matched,
+        /// while supporting standard rooms, split-level platforms, custom tall walls, and double-height lofts.
+        /// </summary>
+        public bool TryResolveCeilingItemZone(
+            ItemObjectRoot? item,
+            out ulong lotGuid,
+            out ZoneWallObject? foundZone,
+            ulong hintLotGuid = 0)
+        {
+            lotGuid = 0;
+            foundZone = null;
+            if (item == null)
+                return false;
+
+            var floorPlat = item.FloorPlacedOn;
+            if (floorPlat != null && floorPlat.IsCeiling && floorPlat.WallZone != null && !floorPlat.WallZone.IsGlobal)
+            {
+                ulong platLot = ResolveCanonicalLotGuid(floorPlat.WallZone.LotPlacedOnGUID);
+                if (platLot != 0)
+                {
+                    lotGuid = platLot;
+                    foundZone = floorPlat.WallZone;
+                    return true;
+                }
+            }
+
+            Vector3 ceilingPos = item.transform != null ? item.transform.position : Vector3.zero;
+            if (item.CubeTransform != null &&
+                (item.transform == null || item.transform.parent == null) &&
+                item.CubeTransform.LocalPosition != Vector3.zero)
+            {
+                ceilingPos = item.CubeTransform.LocalPosition;
+            }
+
+            ulong effectiveHint = hintLotGuid != 0
+                ? hintLotGuid
+                : (item.LotPlacedOnGUID != 0
+                    ? item.LotPlacedOnGUID
+                    : (floorPlat?.WallZone != null ? floorPlat.WallZone.LotPlacedOnGUID : 0));
+
+            _scratchCeilingCandidateLots.Clear();
+            ulong canonicalHint = ResolveCanonicalLotGuid(effectiveHint);
+            if (canonicalHint != 0)
+                _scratchCeilingCandidateLots.Add(canonicalHint);
+
+            if (LotManager.Instance != null)
+            {
+                ulong posLot = ResolveCanonicalLotGuid(LotManager.Instance.GetLotFromPosition(ceilingPos));
+                if (posLot != 0 && !_scratchCeilingCandidateLots.Contains(posLot))
+                    _scratchCeilingCandidateLots.Add(posLot);
+            }
+
+            var configuredLots = Plugin.SaveService.CurrentState?.Lots;
+            if (configuredLots != null)
+            {
+                foreach (var kvp in configuredLots)
+                {
+                    if (kvp.Value != null && kvp.Value.IsMultiPropertyEnabled && !_scratchCeilingCandidateLots.Contains(kvp.Key))
+                        _scratchCeilingCandidateLots.Add(kvp.Key);
+                }
+            }
+
+            float x = ceilingPos.x;
+            float z = ceilingPos.z;
+            float maxAllowedFloorY = ceilingPos.y - 0.15f;
+
+            // Pass 1: standard, tall-wall, and split-level rooms whose ceiling reaches ceilingPos.y.
+            ZoneWallObject? bestZone = null;
+            ulong bestLot = 0;
+            float bestFloorY = float.MinValue;
+            float bestArea = float.MaxValue;
+
+            // Pass 2: double-height lofts / mezzanines / stairwells with no active intermediate ceiling.
+            ZoneWallObject? loftZone = null;
+            ulong loftLot = 0;
+            float loftFloorY = float.MinValue;
+            float loftArea = float.MaxValue;
+
+            for (int c = 0; c < _scratchCeilingCandidateLots.Count; c++)
+            {
+                ulong candLot = _scratchCeilingCandidateLots[c];
+                var geom = GetOrBuildLotGeometry(candLot);
+                if (geom == null || !geom.HasBounds)
+                    continue;
+
+                if (x < geom.MinX || x > geom.MaxX || z < geom.MinZ || z > geom.MaxZ)
+                    continue;
+
+                var zoneBounds = geom.ZoneBounds;
+                for (int i = 0; i < zoneBounds.Length; i++)
+                {
+                    var zb = zoneBounds[i];
+                    if (zb.Zone == null || zb.FloorY >= maxAllowedFloorY)
+                        continue;
+
+                    if (x < zb.MinX || x > zb.MaxX || z < zb.MinZ || z > zb.MaxZ)
+                        continue;
+
+                    float spanFromFloor = ceilingPos.y - zb.FloorY;
+                    if (spanFromFloor >= 12.0f)
+                        continue;
+
+                    if (!IsPointInsidePolyXZ(zb.PolyXZ, x, z))
+                        continue;
+
+                    if (spanFromFloor <= zb.RoomHeight + 0.45f)
+                    {
+                        if (zb.FloorY > bestFloorY + 0.05f ||
+                            (Mathf.Abs(zb.FloorY - bestFloorY) <= 0.05f && zb.SurfaceArea < bestArea))
+                        {
+                            bestFloorY = zb.FloorY;
+                            bestArea = zb.SurfaceArea;
+                            bestZone = zb.Zone;
+                            bestLot = candLot;
+                        }
+                    }
+                    else if (!HasActiveCeilingBelow(zb.Zone, ceilingPos.y - 0.25f))
+                    {
+                        if (zb.FloorY > loftFloorY + 0.05f ||
+                            (Mathf.Abs(zb.FloorY - loftFloorY) <= 0.05f && zb.SurfaceArea < loftArea))
+                        {
+                            loftFloorY = zb.FloorY;
+                            loftArea = zb.SurfaceArea;
+                            loftZone = zb.Zone;
+                            loftLot = candLot;
+                        }
+                    }
+                }
+            }
+
+            if (bestZone != null)
+            {
+                lotGuid = bestLot;
+                foundZone = bestZone;
+                return true;
+            }
+
+            if (loftZone != null)
+            {
+                lotGuid = loftLot;
+                foundZone = loftZone;
+                return true;
+            }
+
+            // Fallback for uncached / non-multi-property lots: probe 0.5m below the ceiling attachment point
+            // and reject any zone whose floor sits at or above the ceiling plane.
+            if (TryFindZoneAtWorldPosition(ceilingPos - Vector3.up * 0.5f, out ulong fallbackLot, out var fallbackZone, effectiveHint) &&
+                fallbackLot != 0 && fallbackZone != null &&
+                GetZoneFloorWorldY(fallbackZone) < maxAllowedFloorY)
+            {
+                lotGuid = fallbackLot;
+                foundZone = fallbackZone;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool HasActiveCeilingBelow(ZoneWallObject zone, float maxCeilingY)
+        {
+            if (zone.Platforms == null)
+                return false;
+
+            for (int i = 0; i < zone.Platforms.Count; i++)
+            {
+                var plat = zone.Platforms[i];
+                if (plat == null || !plat.IsCeiling || plat.DisabledByUser)
+                    continue;
+
+                float ceilY = plat.TopRenderer?.MeshRenderer != null &&
+                              plat.TopRenderer.MeshRenderer.bounds.size.sqrMagnitude > 0.001f
+                    ? plat.TopRenderer.MeshRenderer.bounds.center.y
+                    : (plat.transform != null ? plat.transform.position.y : float.MaxValue);
+                if (ceilY <= maxCeilingY)
+                    return true;
             }
 
             return false;
@@ -849,8 +1038,20 @@ namespace ParaEstate.Services
                     if (item == null || visitedIds.Contains(item.InstanceID))
                         continue;
 
+                    if (item.IsCeilingItem)
+                    {
+                        if (TryResolveCeilingItemZone(item, out ulong ceilLot, out var ceilZone, canonical) &&
+                            ceilLot == canonical &&
+                            ceilZone != null &&
+                            zoneSet.Contains(ceilZone.InstanceID))
+                        {
+                            InspectItem(item);
+                        }
+                        continue;
+                    }
+
                     var itemFloorPlat = item.FloorPlacedOn;
-                    int? floorZoneId = itemFloorPlat != null && (!item.IsCeilingItem || itemFloorPlat.IsCeiling)
+                    int? floorZoneId = itemFloorPlat != null
                         ? itemFloorPlat.WallZone?.InstanceID
                         : null;
                     if (floorZoneId.HasValue)
@@ -860,11 +1061,8 @@ namespace ParaEstate.Services
                         continue;
                     }
 
-                    // Wall-mounted, ceiling-mounted, or free-placed item: check if its world position lies inside one of the unit's zones.
-                    Vector3 itemProbePos = item.IsCeilingItem
-                        ? item.transform.position - Vector3.up * 1.0f
-                        : item.transform.position;
-                    if (TryFindZoneAtWorldPosition(itemProbePos, out ulong foundLot, out var foundZone, canonical) &&
+                    // Wall-mounted or free-placed item: check if its world position lies inside one of the unit's zones.
+                    if (TryFindZoneAtWorldPosition(item.transform.position, out ulong foundLot, out var foundZone, canonical) &&
                         foundLot == canonical &&
                         foundZone != null &&
                         zoneSet.Contains(foundZone.InstanceID))

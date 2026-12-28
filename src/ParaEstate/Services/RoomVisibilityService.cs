@@ -933,8 +933,10 @@ namespace ParaEstate.Services
                     if (itemLot == 0 || !_darkenedLots.Contains(itemLot))
                         continue;
 
-                    Vector3 probePos = item.transform.position - Vector3.up * 1.0f;
-                    if (TryFindDarkenedZoneFast2D(probePos, out var ceilZone) && ceilZone != null)
+                    if (Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out _, out var ceilWallZone, itemLot) &&
+                        ceilWallZone != null &&
+                        _zones.TryGetValue(ceilWallZone.InstanceID, out var ceilZone) &&
+                        ceilZone != null)
                     {
                         bool suppressLightsHere = ceilZone.CurrentDarkness >= 0.2f || ceilZone.TargetDarkness >= 0.5f;
                         CollectItemRecursive(item, ceilZone.Zone.InstanceID, suppressLightsHere, depth: 0);
@@ -1365,17 +1367,23 @@ namespace ParaEstate.Services
             if (item == null || _zones.Count == 0)
                 return false;
 
-            // 1. Direct floor/ceiling platform link.
-            // For ceiling lamps, only trust FloorPlacedOn when it is an actual ceiling platform (IsCeiling);
-            // when mounted on the underside of the floor above (!IsCeiling), fall through to the spatial probe below.
-            var floorPlat = item.FloorPlacedOn;
-            var floorZone = floorPlat != null && (!item.IsCeilingItem || floorPlat.IsCeiling)
-                ? floorPlat.WallZone
-                : null;
+            // 1. Ceiling-mounted lamp: always resolve to the room strictly below the ceiling plane.
+            if (item.IsCeilingItem)
+            {
+                ulong hintLot = item.LotPlacedOnGUID != 0
+                    ? item.LotPlacedOnGUID
+                    : (item.FloorPlacedOn?.WallZone != null ? item.FloorPlacedOn.WallZone.LotPlacedOnGUID : 0);
+                return Plugin.ZoneRegistry.TryResolveCeilingItemZone(item, out _, out var ceilWallZone, hintLot) &&
+                       ceilWallZone != null &&
+                       _zones.TryGetValue(ceilWallZone.InstanceID, out match);
+            }
+
+            // 2. Direct floor platform link.
+            var floorZone = item.FloorPlacedOn?.WallZone;
             if (floorZone != null && _zones.TryGetValue(floorZone.InstanceID, out match))
                 return true;
 
-            // 2. Wall-mounted lamp: check mounted side first, then probe forward/back slightly.
+            // 3. Wall-mounted lamp: check mounted side first, then probe forward/back slightly.
             if (item.WallSectionPlacedOn?.Wall != null)
             {
                 var wall = item.WallSectionPlacedOn.Wall;
@@ -1400,11 +1408,8 @@ namespace ParaEstate.Services
                     return true;
             }
 
-            // 3. Spatial 2D fallback (shift ceiling lamps downward 1.0m so they match the room below, not the floor above).
-            Vector3 pos = item.IsCeilingItem
-                ? item.transform.position - Vector3.up * 1.0f
-                : item.transform.position;
-            return TryFindDarkenedZoneFast2D(pos, out match);
+            // 4. Spatial 2D fallback.
+            return TryFindDarkenedZoneFast2D(item.transform.position, out match);
         }
 
         /// <summary>

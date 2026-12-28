@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using ParaEstate.Core;
 using ParaEstate.Models;
 using ParaEstate.Services;
 using TMPro;
@@ -247,11 +248,11 @@ namespace ParaEstate.UI
         {
             try
             {
-                string? pluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location);
-                if (string.IsNullOrEmpty(pluginDir))
+                string assetsDir = ModPaths.AssetsDirectory;
+                if (string.IsNullOrWhiteSpace(assetsDir))
                     return null;
 
-                string fullPath = Path.Combine(pluginDir, "Assets", fileName);
+                string fullPath = Path.Combine(assetsDir, fileName);
                 if (!File.Exists(fullPath))
                     return null;
 

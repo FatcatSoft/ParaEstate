@@ -622,10 +622,13 @@ namespace ParaEstate.Patches
 
             var target = newInteractionValues.Target;
 
-            if (target.ItemInstanceID != 0 && ItemManager.Instance != null)
+            ItemObjectRoot? targetItem = target.ItemInstanceID != 0 && ItemManager.Instance != null
+                ? ItemManager.Instance.GetItemByInstanceID(target.ItemInstanceID)
+                : null;
+
+            if (targetItem != null)
             {
-                var targetItem = ItemManager.Instance.GetItemByInstanceID(target.ItemInstanceID);
-                if (targetItem != null && !Plugin.AccessControl.CanCharacterUseItem(character, targetItem))
+                if (!Plugin.AccessControl.CanCharacterUseItem(character, targetItem))
                 {
                     if (Plugin.Settings?.VerboseLogging?.Value == true)
                     {
@@ -635,6 +638,22 @@ namespace ParaEstate.Patches
                     __result = null;
                     return false;
                 }
+
+                // Ceiling items sit up against the upper floor's slab, so their click raycast hit point
+                // (Target.WorldPosition -> ClickedWorldPosition) can have the Y elevation of the upstairs unit.
+                // Project WorldPosition down onto the ceiling item's resolved room floor so any fallback
+                // locomotion or social-cluster placement stays inside the room below.
+                if (targetItem.IsCeilingItem &&
+                    target.WorldPosition != Vector3.zero &&
+                    Plugin.AccessControl.TryGetResolvedItemFloorY(targetItem, out float itemFloorY) &&
+                    target.WorldPosition.y > itemFloorY + 0.5f)
+                {
+                    var adjustedTarget = target;
+                    adjustedTarget.WorldPosition = new Vector3(target.WorldPosition.x, itemFloorY, target.WorldPosition.z);
+                    newInteractionValues.Target = adjustedTarget;
+                }
+
+                return true;
             }
 
             if (target.WorldPosition != Vector3.zero &&
@@ -1058,15 +1077,24 @@ namespace ParaEstate.Patches
                 if (ch == null || ch.GetSelectingPlayer() < 0)
                     continue;
 
-                if (targetItem != null && !Plugin.AccessControl.CanCharacterUseItem(ch, targetItem))
+                if (targetItem != null)
                 {
-                    string? reason = Plugin.AccessControl.GetAccessDenialReason(ch, target.WorldPosition, targetItem, lotGUID);
-                    if (!string.IsNullOrEmpty(reason))
-                        UnitEditorWindow.Instance?.ShowAccessToast(reason);
+                    if (!Plugin.AccessControl.CanCharacterUseItem(ch, targetItem))
+                    {
+                        string? reason = Plugin.AccessControl.GetAccessDenialReason(ch, target.WorldPosition, targetItem, lotGUID);
+                        if (!string.IsNullOrEmpty(reason))
+                            UnitEditorWindow.Instance?.ShowAccessToast(reason);
 
-                    Plugin.Log.LogInfo($"[AccessControl] Blocked player item interaction for {ch.GUID} on item #{target.ItemInstanceID}");
-                    __result = 0;
-                    return false;
+                        Plugin.Log.LogInfo($"[AccessControl] Blocked player item interaction for {ch.GUID} on item #{target.ItemInstanceID}");
+                        __result = 0;
+                        return false;
+                    }
+
+                    // Do not evaluate raw target.WorldPosition when an item is targeted: UIInteractions always
+                    // populates target.WorldPosition with the 3D raycast hit on the item's collider (which on
+                    // ceiling lamps sits right at the upper floor's elevation). Note that "Walk here" on a rug
+                    // explicitly clears target.ItemInstanceID = 0 in UIInteractionsListItem.ClickedInteraction.
+                    continue;
                 }
 
                 if (hasWorldPos && !Plugin.AccessControl.CanCharacterAccessPosition(ch, target.WorldPosition, lotGUID))

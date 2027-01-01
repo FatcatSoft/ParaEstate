@@ -641,6 +641,21 @@ namespace ParaEstate.Patches
                 label: "ItemIsOnLotTypeEvaluator.Evaluate");
 
             TryPatch(
+                AccessTools.Method(typeof(IsFrontDoorOfLotEvaluator), nameof(IsFrontDoorOfLotEvaluator.Evaluate)),
+                postfix: AccessTools.Method(typeof(MixedUseAndLeasePatches), nameof(MixedUseAndLeasePatches.OnIsFrontDoorOfLotEvaluate)),
+                label: "IsFrontDoorOfLotEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(ItemIsOnLotOfHouseholdEvaluator), nameof(ItemIsOnLotOfHouseholdEvaluator.Evaluate)),
+                postfix: AccessTools.Method(typeof(MixedUseAndLeasePatches), nameof(MixedUseAndLeasePatches.OnItemIsOnLotOfHouseholdEvaluate)),
+                label: "ItemIsOnLotOfHouseholdEvaluator.Evaluate");
+
+            TryPatch(
+                AccessTools.Method(typeof(IsFrontDoorOfCurrentHouseholdLotEvaluator), nameof(IsFrontDoorOfCurrentHouseholdLotEvaluator.Evaluate)),
+                postfix: AccessTools.Method(typeof(MixedUseAndLeasePatches), nameof(MixedUseAndLeasePatches.OnIsFrontDoorOfCurrentHouseholdLotEvaluate)),
+                label: "IsFrontDoorOfCurrentHouseholdLotEvaluator.Evaluate");
+
+            TryPatch(
                 AccessTools.Method(typeof(IsAtLotTypeEvaluator), nameof(IsAtLotTypeEvaluator.Evaluate)),
                 postfix: AccessTools.Method(typeof(MixedUseAndLeasePatches), nameof(MixedUseAndLeasePatches.OnIsAtLotTypeEvaluate)),
                 label: "IsAtLotTypeEvaluator.Evaluate");

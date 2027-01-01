@@ -64,6 +64,36 @@ namespace ParaEstate.Services
             }
         }
 
+        /// <summary>
+        /// Returns true if the given Setting.LotType GUID represents a non-residential commercial,
+        /// shop, pharmacy, rabbit-hole, or public venue lot type (as opposed to Residential/Home/Empty).
+        /// </summary>
+        public bool IsNonResidentialLotType(ulong lotTypeGuid)
+        {
+            if (lotTypeGuid == 0)
+                return false;
+
+            var lotType = GetLotType(lotTypeGuid);
+            if (lotType == null)
+                return false;
+
+            ulong defaultLotTypeGuid = 0;
+            try { defaultLotTypeGuid = Settings.Get<LotTypes>()?.DefaultLotType ?? 0; }
+            catch (Exception ex) { Plugin.LogVerbose("MixedUseLotService", ex); }
+
+            if (defaultLotTypeGuid != 0 && lotTypeGuid == defaultLotTypeGuid)
+                return false;
+
+            string name = lotType.DisplayName ?? string.Empty;
+            if (string.IsNullOrEmpty(name))
+                return false;
+
+            return name.IndexOf("Residen", StringComparison.OrdinalIgnoreCase) < 0 &&
+                   name.IndexOf("Home", StringComparison.OrdinalIgnoreCase) < 0 &&
+                   name.IndexOf("House", StringComparison.OrdinalIgnoreCase) < 0 &&
+                   name.IndexOf("Empty", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
         public static string GetLocalizedLotTypeName(LotType? lt)
         {
             if (lt == null)

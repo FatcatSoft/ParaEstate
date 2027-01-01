@@ -111,8 +111,9 @@ namespace ParaEstate.Services
         }
 
         /// <summary>
-        /// Checks whether an NPC household currently owns a home (vanilla lot or residential unit) in town,
-        /// returning the first valid home's address/label when available.
+        /// Checks whether an NPC household currently owns or occupies a home or business property
+        /// (vanilla materialized lot, unmaterialized premade/impostor town lot, or multi-property unit)
+        /// in town, returning the first valid lot's address/label when available.
         /// </summary>
         public bool TryGetHouseholdExistingTownHome(AssetHousehold? hh, out string homeLabel, out int homeCount)
         {
@@ -123,24 +124,59 @@ namespace ParaEstate.Services
                 return false;
 
             var homeLotGuids = new List<ulong>();
+            var zoneMgr = ZoneManager.Instance;
 
-            // 1. Check valid owned AssetLots in the household's vanilla OwnedLots list.
+            // 1. Check owned lots in the household's vanilla OwnedLots list — including unmaterialized
+            //    premade/impostor town lots whose GUID is a LotPerimeterZoneObject.LotGUID (not yet an AssetLot).
             var ownedLots = hh.Data.OwnedLots;
             if (ownedLots != null)
             {
                 for (int i = 0; i < ownedLots.Count; i++)
                 {
                     ulong guid = ownedLots[i];
-                    if (guid == 0 || !ZoneRegistryService.IsValidAssetLotGuid(guid))
+                    if (guid == 0)
                         continue;
 
                     ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(guid);
-                    if (canonical != 0 && !homeLotGuids.Contains(canonical))
-                        homeLotGuids.Add(canonical);
+                    bool isRealLot = ZoneRegistryService.IsValidAssetLotGuid(guid) ||
+                                     zoneMgr?.GetLotPerimeterZoneObjectByGUID(guid) != null ||
+                                     (canonical != 0 && zoneMgr?.GetLotPerimeterZoneObjectByGUID(canonical) != null);
+
+                    if (!isRealLot && canonical != 0)
+                    {
+                        ulong liveAsset = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(canonical);
+                        isRealLot = liveAsset != 0 && ZoneRegistryService.IsValidAssetLotGuid(liveAsset);
+                    }
+
+                    if (!isRealLot)
+                        continue;
+
+                    ulong key = canonical != 0 ? canonical : guid;
+                    if (!homeLotGuids.Contains(key))
+                        homeLotGuids.Add(key);
                 }
             }
 
-            // 2. Also check any residential units owned or rented by this household across multi-property lots.
+            // 2. Cross-check town LotPerimeterZoneObjects directly in case a premade household owns a
+            //    town slot perimeter whose GUID wasn't resolved above.
+            var allZones = zoneMgr?.AllZones;
+            if (allZones != null)
+            {
+                for (int i = 0; i < allZones.Count; i++)
+                {
+                    if (allZones[i] is LotPerimeterZoneObject lp && lp != null && lp.HouseholdOwnerGUID == hh.GUID)
+                    {
+                        ulong rawGuid = lp.LotGUID != 0 ? lp.LotGUID : lp.RealLotGUID;
+                        ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(rawGuid);
+                        ulong key = canonical != 0 ? canonical : rawGuid;
+                        if (key != 0 && !homeLotGuids.Contains(key))
+                            homeLotGuids.Add(key);
+                    }
+                }
+            }
+
+            // 3. Also check any residential or commercial units owned or rented by this household
+            //    across multi-property lots.
             var lots = Plugin.SaveService?.CurrentState?.Lots;
             if (lots != null)
             {
@@ -153,7 +189,7 @@ namespace ParaEstate.Services
                     for (int i = 0; i < ld.Units.Count; i++)
                     {
                         var u = ld.Units[i];
-                        if (u.Category != UnitCategory.Residential)
+                        if (u.Category == UnitCategory.Common)
                             continue;
 
                         bool occupies = u.OwnerHouseholdGuid == hh.GUID || u.IsTenant(hh.GUID);
@@ -167,18 +203,26 @@ namespace ParaEstate.Services
             if (homeCount == 0)
                 return false;
 
-            // Resolve a human-readable address/name for the primary home lot.
+            // Resolve a human-readable address/name for the primary home/property lot.
             ulong firstLot = homeLotGuids[0];
             try
             {
                 ulong liveGuid = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(firstLot);
-                var perim = ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(liveGuid != 0 ? liveGuid : firstLot)
-                    ?? ZoneManager.Instance?.GetLotPerimeterZoneObjectByGUID(firstLot);
+                var perim = zoneMgr?.GetLotPerimeterZoneObjectByGUID(firstLot)
+                    ?? (liveGuid != 0 ? zoneMgr?.GetLotPerimeterZoneObjectByGUID(liveGuid) : null);
+
                 string addr = perim?.GetAddress() ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(addr))
+                    addr = perim?.DisplayName ?? string.Empty;
+
+                if (string.IsNullOrWhiteSpace(addr))
                 {
-                    var assetLot = LotManager.Instance?.GetLotByGUID(liveGuid != 0 ? liveGuid : firstLot)
-                        ?? LotManager.Instance?.GetLotByGUID(firstLot);
+                    var assetLot = (liveGuid != 0 ? LotManager.Instance?.GetLotByGUID(liveGuid) : null)
+                        ?? LotManager.Instance?.GetLotByGUID(firstLot)
+                        ?? (perim != null && perim.ProxyPremadeLotGUID != 0
+                            ? LotManager.Instance?.GetLotByGUID(perim.ProxyPremadeLotGUID)
+                            : null);
+
                     addr = assetLot?.GetAddress() ?? string.Empty;
                     if (string.IsNullOrWhiteSpace(addr))
                         addr = assetLot?.PremadeLotName ?? string.Empty;

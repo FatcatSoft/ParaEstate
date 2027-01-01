@@ -1364,7 +1364,12 @@ namespace ParaEstate.Services
                 return;
 
             household.Data.OwnedLots ??= new List<ulong>();
-            ZoneRegistryService.SanitizeHouseholdOwnedLots(household.Data.OwnedLots);
+            // Only sanitize the active player household's OwnedLots; NPC households can legitimately
+            // hold unmaterialized premade LotPerimeterZoneObject slot GUIDs in OwnedLots.
+            if (HouseholdManager.Instance != null && household.GUID == HouseholdManager.Instance.CurrentHouseholdGUID)
+            {
+                ZoneRegistryService.SanitizeHouseholdOwnedLots(household.Data.OwnedLots);
+            }
 
             ulong canonical = Plugin.ZoneRegistry.ResolveCanonicalLotGuid(lotGuid);
             ulong liveAsset = Plugin.ZoneRegistry.ResolveLiveAssetLotGuid(canonical);
@@ -1388,7 +1393,11 @@ namespace ParaEstate.Services
             var hh = HouseholdManager.Instance?.GetHouseholdByGUID(householdGuid);
             if (hh?.Data?.OwnedLots != null)
             {
-                ZoneRegistryService.SanitizeHouseholdOwnedLots(hh.Data.OwnedLots);
+                if (HouseholdManager.Instance != null && householdGuid == HouseholdManager.Instance.CurrentHouseholdGUID)
+                {
+                    ZoneRegistryService.SanitizeHouseholdOwnedLots(hh.Data.OwnedLots);
+                }
+
                 bool removed = hh.Data.OwnedLots.Remove(canonical);
                 if (liveAsset != 0)
                     removed |= hh.Data.OwnedLots.Remove(liveAsset);

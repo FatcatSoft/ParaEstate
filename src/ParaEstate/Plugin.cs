@@ -16,7 +16,7 @@ namespace ParaEstate
     {
         public const string PluginGuid = "com.paraestate.mod";
         public const string PluginName = "ParaEstate";
-        public const string PluginVersion = "0.1.7";
+        public const string PluginVersion = "0.1.8";
         public const string GitHubOwner = "FatcatSoft";
         public const string GitHubRepo = "ParaEstate";
         /// <summary>
